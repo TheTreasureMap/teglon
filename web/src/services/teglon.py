@@ -689,7 +689,6 @@ class Teglon:
             # The API reads these files while extract rewrites them; t1 is from before any query ran.
             write_atomically(file_output, lambda tmp: output_table.write(tmp, overwrite=True, format='ascii.ecsv'),
                              data_read_at=t1)
-            chmod_outputfile(file_output)
 
         t2 = time.time()
         _print("\n********* start DEBUG ***********")

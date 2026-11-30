@@ -13,6 +13,7 @@ def write_atomically(path, write, data_read_at):
     os.close(fd)
     try:
         write(tmp)
+        chmod_outputfile(tmp)   # mkstemp makes it owner-only
         os.utime(tmp, (data_read_at, data_read_at))
         os.replace(tmp, path)
     except BaseException:

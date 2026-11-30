@@ -1,4 +1,5 @@
 import os
+import stat
 import tempfile
 import unittest
 
@@ -25,6 +26,7 @@ class TestWriteAtomically(unittest.TestCase):
         with open(self.path) as fh:
             self.assertEqual(fh.read(), "new")
         self.assertEqual(os.path.getmtime(self.path), 1000.0)
+        self.assertTrue(os.stat(self.path).st_mode & stat.S_IROTH)   # readable by other users
         self.assertEqual(os.listdir(self.tmp.name), ["table.txt"])
 
     def test_failed_write_leaves_old_file(self):
