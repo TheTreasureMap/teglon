@@ -183,6 +183,11 @@ def suggested_pointings(instrument_id: int, graceid: str = "", exclude_planned: 
     healpix_file = _latest_map_file(graceid)
     path = _table_path(graceid, instrument_id, healpix_file, exclude_planned)
     if path and os.path.exists(path):
+        # The ingest cron syncs completed pointings but only re-extracts its all-telescopes table, so rebuild a
+        # stale per-instrument table here. The stale one is still returned; the next request gets the fresh one.
+        if not exclude_planned and not tm_tiling.table_is_current(path, graceid) \
+                and not _recent_failure("setup", graceid, instrument_id):
+            _queue("setup", graceid, instrument_id)
         return dict(graceid=graceid, healpix_file=healpix_file, **tiles_json.tile_file_to_json(path))
     if exclude_planned:   # gwtm starts a planned run alongside this request, which sets the instrument up
         raise ApiError(404, "No table that excludes planned pointings yet")

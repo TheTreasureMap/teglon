@@ -101,6 +101,32 @@ class TestApi(unittest.TestCase):
         self.assertEqual(r.json()["graceid"], "S1")
         self.assertEqual(r.json()["pointings"], [{"ra": 1.0}])
 
+    def test_stale_table_returned_and_rebuilt_once(self):
+        self.detector = (1, "SWOPE")
+        open(self.table, "w").close()
+        seen = []
+        with mock.patch.object(tm_tiling, "table_is_current", lambda p, g: False), \
+                mock.patch.object(tm_tiling, "write_suggested_pointings",
+                                  lambda g, i, exclude_planned=False: seen.append(exclude_planned)):
+            release = self.hold_worker()
+            first = self.get("/suggested_pointings?graceid=S1&instrument_id=5")
+            second = self.get("/suggested_pointings?graceid=S1&instrument_id=5")
+            planned = self.get("/suggested_pointings?graceid=S1&instrument_id=5&exclude_planned=true")
+            release.set()
+            self.drain()
+        self.assertEqual((first.status_code, second.status_code, planned.status_code), (200, 200, 200))
+        self.assertEqual(seen, [False])   # one refresh, and none for the planned table
+
+    def test_current_table_not_rebuilt(self):
+        self.detector = (1, "SWOPE")
+        open(self.table, "w").close()
+        write = mock.Mock()
+        with mock.patch.object(tm_tiling, "table_is_current", lambda p, g: True), \
+                mock.patch.object(tm_tiling, "write_suggested_pointings", write):
+            self.assertEqual(self.get("/suggested_pointings?graceid=S1&instrument_id=5").status_code, 200)
+            self.drain()
+        write.assert_not_called()
+
     def test_failed_setup_is_held(self):
         calls = []
 
