@@ -972,7 +972,8 @@ def build_parser():
     p = sub.add_parser("extract", help="Extract ranked tile lists from an ingested map")
     _add_common_event_args(p)
     p.add_argument("--tele", default="a")
-    p.add_argument("--band", default="r", help="Band (g,r,i,z,I,J). Default: r")
+    p.add_argument("--band", default=None,
+                   help="Band (g,r,i,z,I,J). Default: the detector's usual band (J for NEWFIRM, I for T80S), else r")
     p.add_argument("--extinct", type=float, default=0.5)
     p.add_argument("--prob-type", dest="prob_type", default="4D", choices=["4D", "2D"])
     p.add_argument("--cum-prob", dest="cum_prob", type=float, default=0.9)

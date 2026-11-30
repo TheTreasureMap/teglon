@@ -4,9 +4,11 @@ See docs/suggested_pointings_api.md.
 """
 
 import os
+import time
 
 from web.src.output.tiles_json import tile_file_path
 from web.src.utilities.Database_Helpers import query_db
+from web.src.utilities.filesystem_utilties import write_atomically
 from web.src.utilities.get_TM_pointings import (SKIP_TM_INSTRUMENT_IDS, TM_SOURCE_PLANNED, latest_map,
                                                 pointings_changed_at, sync_pointings, tm_get, treasuremap_settings)
 
@@ -104,6 +106,8 @@ def event_contours(graceid, include_planned=False):
         with open(path) as fh:
             return json.load(fh)
 
+    data_read_at = time.time()
+
     nside = int(query_db(["SELECT RescaledNSIDE FROM HealpixMap WHERE id = %d;" % map_id])[0][0][0])
     rows = query_db(["SELECT hp.Pixel_Index, hpc.NetPixelProb FROM HealpixPixel hp "
                      "JOIN HealpixPixel_Completeness hpc ON hpc.HealpixPixel_id = hp.id "
@@ -122,7 +126,9 @@ def event_contours(graceid, include_planned=False):
          "contours": [{"polygon": polygon} for polygon in polygons]}
         for level, polygons in coverage_contours(prob, covered)]}
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path + ".tmp", "w") as fh:
-        json.dump(body, fh)
-    os.replace(path + ".tmp", path)
+
+    def write(tmp):
+        with open(tmp, "w") as fh:
+            json.dump(body, fh)
+    write_atomically(path, write, data_read_at)
     return body

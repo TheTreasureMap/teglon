@@ -177,7 +177,7 @@ class Teglon:
         galaxy_composed = galaxy_select.format(where_filter=w, f99_coefficient=band_F99, num_tiles=num_tiles)
         return galaxy_composed
 
-    def extract_tiles(self, gw_id, healpix_dir='./web/events/{GWID}', healpix_file="bayestar.fits.gz", tele="a", band="r",
+    def extract_tiles(self, gw_id, healpix_dir='./web/events/{GWID}', healpix_file="bayestar.fits.gz", tele="a", band=None,
                       extinct=0.5, prob_type="4D", cum_prob=0.9, num_tiles=1000, min_ra=-1.0, max_ra=-1.0, max_dec=-1.0,
                       min_dec=-1.0, exclude_observed=True, exclude_planned=False):
 
@@ -240,7 +240,8 @@ class Teglon:
             is_error = True
             _print("Telescope selection is required.")
 
-        if band not in band_mapping:
+        # No band: each detector's default_settings band, else r.
+        if band is not None and band not in band_mapping:
             is_error = True
             _print("Invalid band selection. Available bands: %s" % band_mapping.keys())
 
@@ -547,7 +548,7 @@ class Teglon:
             if "NICKEL" not in all_detector_names:
                 all_detector_names.append("NICKEL")
             for detector_name in all_detector_names:
-                band_shortname = default_settings.get(detector_name, band)
+                band_shortname = default_settings.get(detector_name, band or "r")
 
                 detector_result = query_db([detector_select_by_name], params_list=[(detector_name,)])[0][0]
                 detector_id = int(detector_result[0])
@@ -592,7 +593,7 @@ class Teglon:
             detector_min_dec = float(detector_result[6])
             detector_max_dec = float(detector_result[7])
 
-            band_name = band_mapping[band]
+            band_name = band_mapping[band or default_settings.get(detector_name, "r")]
             band_result = query_db([band_select], params_list=[(band_name,)])[0][0]
             band_F99 = float(band_result[2])
 
@@ -685,8 +686,9 @@ class Teglon:
             comments["CMD"] = cmd
 
             output_table.meta['comments'] = comments
-            output_table.write(file_output, overwrite=True, format='ascii.ecsv')
-            chmod_outputfile(file_output)
+            # The API reads these files while extract rewrites them; t1 is from before any query ran.
+            write_atomically(file_output, lambda tmp: output_table.write(tmp, overwrite=True, format='ascii.ecsv'),
+                             data_read_at=t1)
 
         t2 = time.time()
         _print("\n********* start DEBUG ***********")
