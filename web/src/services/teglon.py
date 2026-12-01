@@ -2976,7 +2976,7 @@ class Teglon:
         if insert_records(band_insert, band_data):
             _print("Success!")
         else:
-            raise ("Error with INSERT! Exiting...")
+            raise RuntimeError("Error with INSERT! Exiting...")
         _print("...Done")
 
     def generate_static_grid_inserts(self, teglon_detector_id, detector_prefix, ebv_dict, skypixel_dict):
@@ -3053,7 +3053,9 @@ class Teglon:
                                     )
 
         _print("INSERTing all static tiles ...")
-        batch_insert(insert_static_tile, static_tile_data)
+        # Each row carries the footprint polygon, which for a many-CCD camera (DECam) is large enough that the
+        # default 50,000-row batch passes MySQL's max_allowed_packet.
+        batch_insert(insert_static_tile, static_tile_data, batch_size=2000)
 
     def add_static_grid(self, teglon_detector_id, detector_prefix):
 
