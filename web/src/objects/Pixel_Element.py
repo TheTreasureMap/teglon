@@ -121,7 +121,7 @@ class Pixel_Element(Teglon_Shape):
 
         # Sanity
         if nside_out < self.nside:
-            raise ("Can't get enclosed pixel indices for lower resolution pixels!")
+            raise RuntimeError("Can't get enclosed pixel indices for lower resolution pixels!")
 
         if len(self.__epi) == 0:
 

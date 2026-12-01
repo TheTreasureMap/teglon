@@ -229,7 +229,7 @@ def batch_insert(insert_statement, insert_data, batch_size=50000):
             i = j
             j += batch_size
         else:
-            raise ("Error inserting batch! Exiting...")
+            raise RuntimeError("Error inserting batch! Exiting...")
 
         t2 = time.time()
 
@@ -247,7 +247,7 @@ def batch_insert(insert_statement, insert_data, batch_size=50000):
 
     payload = insert_data[i:k]
     if not insert_records(insert_statement, payload):
-        raise ("Error inserting batch! Exiting...")
+        raise RuntimeError("Error inserting batch! Exiting...")
 
     t2 = time.time()
 
