@@ -7,19 +7,13 @@ import os
 import time
 
 from web.src.output.tiles_json import tile_file_path
+from web.src.services.galaxy_mode import GALAXY_TARGETED_SQL, GRIDDED_SQL
 from web.src.utilities.Database_Helpers import query_db
 from web.src.utilities.filesystem_utilties import write_atomically
 from web.src.utilities.get_TM_pointings import (SKIP_TM_INSTRUMENT_IDS, TM_SOURCE_PLANNED, latest_map,
                                                 pointings_changed_at, sync_pointings, tm_get, treasuremap_settings)
 
 CONTOUR_COLORS = {50: "#e6194B", 90: "#f58231"}
-
-# Below this field of view (sq deg) a whole-sky tile grid is over ~200,000 tiles, more than the API's memory can
-# build, so the instrument gets galaxy-targeted suggestions instead, as small-field telescopes observe anyway.
-GALAXY_MODE_MAX_AREA = 0.2
-# SQL over `Detector d`. A detector with a grid is tiled; a small one without is galaxy-targeted.
-GRIDDED_SQL = "EXISTS (SELECT 1 FROM StaticTile st WHERE st.Detector_id = d.id)"
-GALAXY_TARGETED_SQL = "(d.Area < %s AND NOT %s)" % (GALAXY_MODE_MAX_AREA, GRIDDED_SQL)
 
 
 def detector_for_instrument(instrument_id):

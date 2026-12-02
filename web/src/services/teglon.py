@@ -45,7 +45,7 @@ from web.src.utilities.Database_Helpers import *
 from web.src.utilities.filesystem_utilties import *
 from web.src.utilities.HEALPix_Helpers import *
 from web.src.output.tiles_json import table_file_name
-from web.src.services.tm_tiling import GALAXY_TARGETED_SQL, GRIDDED_SQL
+from web.src.services.galaxy_mode import GALAXY_TARGETED_SQL, GRIDDED_SQL
 from ligo.skymap.postprocess.util import find_greedy_credible_levels
 
 from configparser import RawConfigParser
@@ -182,16 +182,17 @@ class Teglon:
     @staticmethod
     def extract_all_detector_names(event_dir, gw_id, healpix_file):
         """The detectors `extract --tele a` writes tables for: every detector with a grid (Treasure Map ones first),
-        NICKEL, and each galaxy-targeted Treasure Map detector that already has a table for this event (one the API
-        was asked for), so new pointings refresh it."""
+        NICKEL, and each galaxy-targeted Treasure Map detector that already has a table for this event, either kind
+        (one the API was asked for), so new pointings refresh it."""
         names = [row[0] for row in query_db(["""
             SELECT d.Name FROM Detector d WHERE %s ORDER BY d.TM_id IS NULL, d.id;""" % GRIDDED_SQL])[0]]
         if "NICKEL" not in names:
             names.append("NICKEL")
         names += [row[0] for row in query_db(["""
             SELECT d.Name FROM Detector d WHERE d.TM_id IS NOT NULL AND %s ORDER BY d.id;""" % GALAXY_TARGETED_SQL])[0]
-                  if row[0] not in names and
-                  os.path.exists(os.path.join(event_dir, table_file_name(gw_id, row[0], healpix_file)))]
+                  if row[0] not in names and any(
+                      os.path.exists(os.path.join(event_dir, table_file_name(gw_id, row[0], healpix_file, suffix=s)))
+                      for s in ("", "_exclplanned"))]
         return names
 
     def extract_tiles(self, gw_id, healpix_dir='./web/events/{GWID}', healpix_file="bayestar.fits.gz", tele="a", band=None,

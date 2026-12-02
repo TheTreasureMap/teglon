@@ -20,7 +20,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - run: pip install numpy==1.23.5 astropy==5.2.2 healpy==1.16.2 ligo.skymap==1.0.7 scipy==1.10.1 shapely==2.0.1 requests fastapi==0.115.6 httpx==0.28.1
+      # The image's versions of what the tests import, including teglon.py's own imports; not the full
+      # project, whose MySQL drivers need system libraries the tests don't use.
+      - run: pip install numpy==1.23.5 astropy==5.2.2 healpy==1.16.2 ligo.skymap==1.0.7 scipy==1.10.1 shapely==2.0.1 requests fastapi==0.115.6 httpx==0.28.1 psutil==5.9.5 matplotlib==3.6.3 dustmaps==1.0.10 astroplan==0.10.1 billiard==4.1.0 ligo-gracedb==2.11.0
       - run: python -m unittest discover -s tests -v
         env:
           PYTHONPATH: ${{ github.workspace }}

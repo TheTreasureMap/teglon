@@ -1,4 +1,5 @@
 """Instruments too small to tile the sky get galaxy-targeted suggestions instead of a tile grid."""
+import importlib.util
 import os
 import sys
 import tempfile
@@ -75,9 +76,11 @@ class TestDetectorForInstrument(unittest.TestCase):
         self.assertIn("d.TM_id = 10", seen[0])
 
 
-teglon = _import_without_db("web.src.services.teglon")
+HAS_TEGLON_DEPS = all(importlib.util.find_spec(m) is not None for m in ("healpy", "psutil", "billiard", "astroplan"))
+teglon = _import_without_db("web.src.services.teglon") if HAS_TEGLON_DEPS else None
 
 
+@unittest.skipUnless(HAS_TEGLON_DEPS, "teglon.py's dependencies not installed (run inside the Teglon Docker image)")
 class TestExtractTiles(unittest.TestCase):
     """extract_tiles against a fake database: which query each detector gets, and what its table records."""
 
@@ -136,7 +139,8 @@ class TestExtractTiles(unittest.TestCase):
         self.extract(tele="a")
         self.assertEqual(sorted(f for f in os.listdir(self.event_dir) if f.endswith(".txt")),
                          ["S1_BIG_4D_0.9_map.fits.txt", "S1_NICKEL_4D_0.9_map.fits.txt"])
-        open(os.path.join(self.event_dir, "S1_SMALL_4D_0.9_map.fits.txt"), "w").close()   # the API asked for it
+        # The API's first request for SMALL was a planned run, so only its planned-excluding table exists.
+        open(os.path.join(self.event_dir, "S1_SMALL_4D_0.9_map.fits_exclplanned.txt"), "w").close()
         self.extract(tele="a")
         self.assertEqual(self.table("SMALL").meta["comments"]["TARGETS"], "galaxies")
 

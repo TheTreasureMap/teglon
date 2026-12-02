@@ -688,7 +688,7 @@ def cmd_add_telescope(args):
                    max_dec=args.max_dec, **geo)
 
     from web.src.utilities.Database_Helpers import query_db
-    from web.src.services.tm_tiling import GALAXY_MODE_MAX_AREA
+    from web.src.services.galaxy_mode import GALAXY_MODE_MAX_AREA
     if args.teglon_detector_id is not None:
         rows = query_db(["SELECT id, Name, Area FROM Detector WHERE id = %d;" % args.teglon_detector_id])[0]
     else:
@@ -741,7 +741,7 @@ def cmd_list_telescopes(args):
     """List registered telescopes/detectors: Treasure Map id, dec limits, and static-grid size
     (a detector with 0 static tiles gets galaxy-targeted `extract` output if its field of view is small, else none)."""
     from web.src.utilities.Database_Helpers import query_db
-    from web.src.services.tm_tiling import GALAXY_MODE_MAX_AREA
+    from web.src.services.galaxy_mode import GALAXY_MODE_MAX_AREA
     res = query_db(["""
         SELECT d.id, d.Name, d.TM_id, d.MinDec, d.MaxDec, COUNT(st.id) AS static_tiles, d.Area
         FROM Detector d
