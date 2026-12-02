@@ -44,6 +44,8 @@ from web.src.objects.Pixel_Element import *
 from web.src.utilities.Database_Helpers import *
 from web.src.utilities.filesystem_utilties import *
 from web.src.utilities.HEALPix_Helpers import *
+from web.src.output.tiles_json import table_file_name
+from web.src.services.tm_tiling import GALAXY_TARGETED_SQL, GRIDDED_SQL
 from ligo.skymap.postprocess.util import find_greedy_credible_levels
 
 from configparser import RawConfigParser
@@ -177,6 +179,21 @@ class Teglon:
         galaxy_composed = galaxy_select.format(where_filter=w, f99_coefficient=band_F99, num_tiles=num_tiles)
         return galaxy_composed
 
+    @staticmethod
+    def extract_all_detector_names(event_dir, gw_id, healpix_file):
+        """The detectors `extract --tele a` writes tables for: every detector with a grid (Treasure Map ones first),
+        NICKEL, and each galaxy-targeted Treasure Map detector that already has a table for this event (one the API
+        was asked for), so new pointings refresh it."""
+        names = [row[0] for row in query_db(["""
+            SELECT d.Name FROM Detector d WHERE %s ORDER BY d.TM_id IS NULL, d.id;""" % GRIDDED_SQL])[0]]
+        if "NICKEL" not in names:
+            names.append("NICKEL")
+        names += [row[0] for row in query_db(["""
+            SELECT d.Name FROM Detector d WHERE d.TM_id IS NOT NULL AND %s ORDER BY d.id;""" % GALAXY_TARGETED_SQL])[0]
+                  if row[0] not in names and
+                  os.path.exists(os.path.join(event_dir, table_file_name(gw_id, row[0], healpix_file)))]
+        return names
+
     def extract_tiles(self, gw_id, healpix_dir='./web/events/{GWID}', healpix_file="bayestar.fits.gz", tele="a", band=None,
                       extinct=0.5, prob_type="4D", cum_prob=0.9, num_tiles=1000, min_ra=-1.0, max_ra=-1.0, max_dec=-1.0,
                       min_dec=-1.0, exclude_observed=True, exclude_planned=False):
@@ -297,7 +314,9 @@ class Teglon:
         # region SQL Statements
         healpix_map_select = "SELECT id FROM HealpixMap WHERE GWID = %s and Filename = %s"
         band_select = "SELECT id, Name, F99_Coefficient FROM Band WHERE `Name`=%s"
-        detector_select_by_name = "SELECT id, Name, Deg_width, Deg_height, Deg_radius, Area, MinDec, MaxDec, ST_AsText(Poly) FROM Detector WHERE Name=%s"
+        detector_select_by_name = ("SELECT d.id, d.Name, d.Deg_width, d.Deg_height, d.Deg_radius, d.Area, d.MinDec, "
+                                   "d.MaxDec, ST_AsText(d.Poly), " + GALAXY_TARGETED_SQL +
+                                   " FROM Detector d WHERE d.Name=%s")
 
         composed_tile_query = '''
             WITH
@@ -534,55 +553,13 @@ class Teglon:
             tile_aggregate = aggregate_tile_2D_cte.format(detector_id="{detector_id}", healpix_map_id=healpix_map_id,
                                                           observed_filter=tile_observed_filter)
 
-        queries_to_execute = {}
+        # One query per detector: tiles from its static grid, or catalogue galaxies for a galaxy-targeted one.
         if extract_all:
-            # DB/TM-driven: every detector with a static grid (Treasure-Map ones
-            # first) plus the galaxy-based NICKEL. default_settings supplies each
-            # detector's default band, falling back to the requested --band.
-            tileable_names_select = """
-                SELECT DISTINCT d.Name, (d.TM_id IS NOT NULL) AS has_tm, d.id
-                FROM Detector d JOIN StaticTile st ON st.Detector_id = d.id
-                ORDER BY has_tm DESC, d.id;
-            """
-            all_detector_names = [row[0] for row in query_db([tileable_names_select])[0]]
-            if "NICKEL" not in all_detector_names:
-                all_detector_names.append("NICKEL")
-            for detector_name in all_detector_names:
-                band_shortname = default_settings.get(detector_name, band or "r")
-
-                detector_result = query_db([detector_select_by_name], params_list=[(detector_name,)])[0][0]
-                detector_id = int(detector_result[0])
-                detector_min_dec = float(detector_result[6])
-                detector_max_dec = float(detector_result[7])
-
-                band_name = band_mapping[band_shortname]
-                band_result = query_db([band_select], params_list=[(band_name,)])[0][0]
-                band_F99 = float(band_result[2])
-
-                if detector_name != 'NICKEL':
-                    queries_to_execute[(detector_name, band_name, band_F99)] = self.compose_tile_query(detector_id,
-                                                                                                  band_F99,
-                                                                                                  extinct,
-                                                                                                  healpix_map_id,
-                                                                                                  tile_where,
-                                                                                                  tile_aggregate,
-                                                                                                  composed_tile_query,
-                                                                                                  num_tiles)
-                else:
-
-                    w = galaxy_where
-                    if not is_box_query:
-                        w = galaxy_where.format(f99_coefficient="{f99_coefficient}", extinct="{extinct}",
-                                                min_dec=detector_min_dec, max_dec=detector_max_dec)
-
-                    queries_to_execute[(detector_name, band_name, band_F99)] = self.compose_galaxy_query(band_F99,
-                                                                                                    extinct,
-                                                                                                    galaxies_select,
-                                                                                                    w,
-                                                                                                    num_tiles)
+            detector_names = self.extract_all_detector_names(formatted_healpix_dir, gw_id, healpix_file)
         else:
-            # short flag -> Name; otherwise treat `tele` as an exact detector Name.
-            detector_name = detector_mapping.get(tele, tele)
+            detector_names = [detector_mapping.get(tele, tele)]   # short flag, or an exact detector Name
+        queries_to_execute = {}
+        for detector_name in detector_names:
             detector_lookup = query_db([detector_select_by_name], params_list=[(detector_name,)])[0]
             if len(detector_lookup) == 0:
                 _print("Invalid telescope selection `%s`. Use a short flag (%s) or an exact detector Name."
@@ -590,49 +567,37 @@ class Teglon:
                 return 1
             detector_result = detector_lookup[0]
             detector_id = int(detector_result[0])
-            detector_min_dec = float(detector_result[6])
-            detector_max_dec = float(detector_result[7])
+            galaxy_targeted = bool(detector_result[9])
 
-            band_name = band_mapping[band or default_settings.get(detector_name, "r")]
-            band_result = query_db([band_select], params_list=[(band_name,)])[0][0]
-            band_F99 = float(band_result[2])
+            # All-detector runs use each detector's usual band; a single-detector run honours --band.
+            band_shortname = default_settings.get(detector_name, band or "r") if extract_all \
+                else band or default_settings.get(detector_name, "r")
+            band_name = band_mapping[band_shortname]
+            band_F99 = float(query_db([band_select], params_list=[(band_name,)])[0][0][2])
 
-            if detector_name != 'NICKEL':
-
-                queries_to_execute[(detector_name, band_name, band_F99)] = self.compose_tile_query(detector_id,
-                                                                                              band_F99,
-                                                                                              extinct,
-                                                                                              healpix_map_id,
-                                                                                              tile_where,
-                                                                                              tile_aggregate,
-                                                                                              composed_tile_query,
-                                                                                              num_tiles)
-            else:
+            if galaxy_targeted:
                 w = galaxy_where
                 if not is_box_query:
                     w = galaxy_where.format(f99_coefficient="{f99_coefficient}", extinct="{extinct}",
-                                            min_dec=detector_min_dec, max_dec=detector_max_dec)
-
-                queries_to_execute[(detector_name, band_name, band_F99)] = self.compose_galaxy_query(band_F99,
-                                                                                                extinct,
-                                                                                                galaxies_select, w,
-                                                                                                num_tiles)
+                                            min_dec=float(detector_result[6]), max_dec=float(detector_result[7]))
+                query = self.compose_galaxy_query(band_F99, extinct, galaxies_select, w, num_tiles)
+            else:
+                query = self.compose_tile_query(detector_id, band_F99, extinct, healpix_map_id, tile_where,
+                                                tile_aggregate, composed_tile_query, num_tiles)
+            queries_to_execute[(detector_name, band_name, band_F99, galaxy_targeted)] = query
         # endregion
 
         # Execute queries and build ECSV output
-        output_file_formatter = "{working_dir}/{gw_id}_{detector_name}_{prob_type}_{cum_prob}_{hpx_file}{box_query}.txt"
         box_query_addendum = ""
         if is_box_query:
             box_query_addendum = "_box"
         if exclude_observed and exclude_planned:
             # Separate file so it doesn't overwrite the completed-only tiles.
             box_query_addendum += "_exclplanned"
-        for (detector_name, band_name, band_F99), query in queries_to_execute.items():
+        for (detector_name, band_name, band_F99, galaxy_targeted), query in queries_to_execute.items():
             query_results = query_db([query])[0]
-            file_output = output_file_formatter.format(working_dir=formatted_healpix_dir, gw_id=gw_id,
-                                                       detector_name=detector_name, prob_type=prob_type,
-                                                       cum_prob=cum_prob,
-                                                       hpx_file=healpix_file, box_query=box_query_addendum)
+            file_output = os.path.join(formatted_healpix_dir, table_file_name(
+                gw_id, detector_name, healpix_file, prob_type, cum_prob, box_query_addendum))
 
             cols = ['Field_Name', 'RA', 'Dec', 'Prob', 'Percentile', 'EBV', 'A_lambda', 'Lum_Dist', 'B_mag', 'K_mag']
             dtype = ['U64', 'f8', 'f8', 'f8', 'f8', 'f8', 'f8', 'f8', 'f8', 'f8']
@@ -641,11 +606,11 @@ class Teglon:
 
             # Prob = the field's own probability; Percentile = cumulative probability down the ranked list.
             # Tile rows: (id, FieldName, RA, Dec, net_prob, EBV, A_lambda, mean_dist, cum_prob).
-            # NICKEL galaxy rows: (id, FieldName, RA, Dec, GalaxyProb, EBV, A_lambda, z_dist, B, K) -- no
+            # Galaxy rows: (id, FieldName, RA, Dec, GalaxyProb, EBV, A_lambda, z_dist, B, K) -- no
             # cumulative column, so it's summed here (rows come ranked by GalaxyProb).
             running_galaxy_prob = 0.0
             for qr in query_results:
-                if detector_name == "NICKEL":
+                if galaxy_targeted:
                     running_galaxy_prob += float(qr[4])
                     row_to_add = [qr[1], qr[2], qr[3], qr[4], running_galaxy_prob, qr[5], qr[6], qr[7],
                                   qr[8], qr[9]]
@@ -665,6 +630,7 @@ class Teglon:
             comments["HPX_DIR"] = formatted_healpix_dir
             comments["HPX_FILE"] = healpix_file
             comments["TELESCOPE"] = detector_name
+            comments["TARGETS"] = "galaxies" if galaxy_targeted else "tiles"
             comments["A_LAMBDA_BAND"] = band_name
             comments["F99_BAND_COEF"] = band_F99
             comments["EXTINCT_THRESH"] = extinct
@@ -1042,23 +1008,9 @@ class Teglon:
     
         tile_files = {}
         if plot_all:
-            # get each default tile file for each instrument.
-            default_tile_file_formatted = "{GWID}_{TELE_NAME}_4D_0.9_%s.txt" % healpix_file
-
-            # Same detectors `extract_tiles` writes files for: every detector with a static grid, plus NICKEL.
-            tileable_names_select = """
-                SELECT DISTINCT d.Name, (d.TM_id IS NOT NULL) AS has_tm, d.id
-                FROM Detector d JOIN StaticTile st ON st.Detector_id = d.id
-                ORDER BY has_tm DESC, d.id;
-            """
-            all_detector_names = [row[0] for row in query_db([tileable_names_select])[0]]
-            if "NICKEL" not in all_detector_names:
-                all_detector_names.append("NICKEL")
-
-            for detect_val in all_detector_names:
-                detect_file = "%s/%s" % (formatted_healpix_dir, default_tile_file_formatted.format(
-                    GWID=gw_id, TELE_NAME=detect_val
-                ))
+            # Each detector's default (4D, 0.9) table, for the same detectors `extract --tele a` writes.
+            for detect_val in self.extract_all_detector_names(formatted_healpix_dir, gw_id, healpix_file):
+                detect_file = os.path.join(formatted_healpix_dir, table_file_name(gw_id, detect_val, healpix_file))
                 if os.path.exists(detect_file):
                     tile_files[detect_val] = detect_file
 

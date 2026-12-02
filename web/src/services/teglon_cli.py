@@ -688,12 +688,13 @@ def cmd_add_telescope(args):
                    max_dec=args.max_dec, **geo)
 
     from web.src.utilities.Database_Helpers import query_db
+    from web.src.services.tm_tiling import GALAXY_MODE_MAX_AREA
     if args.teglon_detector_id is not None:
-        rows = query_db(["SELECT id, Name FROM Detector WHERE id = %d;" % args.teglon_detector_id])[0]
+        rows = query_db(["SELECT id, Name, Area FROM Detector WHERE id = %d;" % args.teglon_detector_id])[0]
     else:
         # add_detector doesn't return the new id; find it by its Treasure Map id (also covers a re-run
         # where the detector already existed).
-        rows = query_db(["SELECT id, Name FROM Detector WHERE TM_id = %d ORDER BY id;" % args.tm_detector_id])[0]
+        rows = query_db(["SELECT id, Name, Area FROM Detector WHERE TM_id = %d ORDER BY id;" % args.tm_detector_id])[0]
     if len(rows) == 0:
         logger.error("Detector not found (TM_id=%s, id=%s); can't build its static grid."
                      % (args.tm_detector_id, args.teglon_detector_id))
@@ -702,6 +703,10 @@ def cmd_add_telescope(args):
 
     n_tiles = int(query_db(["SELECT COUNT(*) FROM StaticTile WHERE Detector_id = %d;" % detector_id])[0][0][0])
 
+    if n_tiles == 0 and float(rows[0][2]) < GALAXY_MODE_MAX_AREA:
+        logger.info("\nDetector added without a static grid: its field of view is below %s sq deg, too small to "
+                    "tile the whole sky, so `extract` ranks catalogue galaxies for it instead." % GALAXY_MODE_MAX_AREA)
+        return 0
     if args.no_grid:
         logger.info("\nDetector added without a static grid (--no-grid); `extract` won't produce tiles for it "
                     "until you re-run without --no-grid.")
@@ -734,13 +739,14 @@ def cmd_add_telescope(args):
 
 def cmd_list_telescopes(args):
     """List registered telescopes/detectors: Treasure Map id, dec limits, and static-grid size
-    (a detector with 0 static tiles gets no `extract` output)."""
+    (a detector with 0 static tiles gets galaxy-targeted `extract` output if its field of view is small, else none)."""
     from web.src.utilities.Database_Helpers import query_db
+    from web.src.services.tm_tiling import GALAXY_MODE_MAX_AREA
     res = query_db(["""
-        SELECT d.id, d.Name, d.TM_id, d.MinDec, d.MaxDec, COUNT(st.id) AS static_tiles
+        SELECT d.id, d.Name, d.TM_id, d.MinDec, d.MaxDec, COUNT(st.id) AS static_tiles, d.Area
         FROM Detector d
         LEFT JOIN StaticTile st ON st.Detector_id = d.id
-        GROUP BY d.id, d.Name, d.TM_id, d.MinDec, d.MaxDec
+        GROUP BY d.id, d.Name, d.TM_id, d.MinDec, d.MaxDec, d.Area
         ORDER BY d.id;
     """])
     if not res:
@@ -748,7 +754,8 @@ def cmd_list_telescopes(args):
         return 1
 
     detectors = [{"id": int(r[0]), "name": r[1], "tm_id": None if r[2] is None else int(r[2]),
-                  "min_dec": float(r[3]), "max_dec": float(r[4]), "static_tiles": int(r[5])} for r in res[0]]
+                  "min_dec": float(r[3]), "max_dec": float(r[4]), "static_tiles": int(r[5]), "galaxy_targeted": int(r[5]) == 0 and float(r[6]) < GALAXY_MODE_MAX_AREA}
+                 for r in res[0]]
     if args.json:
         _emit(json.dumps({"detectors": detectors}))
         return 0
@@ -758,7 +765,8 @@ def cmd_list_telescopes(args):
         _emit("%-5s %-32s %-7s %16s %13s%s" % (
             d["id"], d["name"], "-" if d["tm_id"] is None else d["tm_id"],
             "%.1f..%.1f" % (d["min_dec"], d["max_dec"]), d["static_tiles"],
-            "" if d["static_tiles"] or d["tm_id"] is None
+            "  (galaxy-targeted)" if d["galaxy_targeted"]
+            else "" if d["static_tiles"] or d["tm_id"] is None
             else "  (no grid: re-run add-telescope --tm-detector-id %s)" % d["tm_id"]))
     return 0
 

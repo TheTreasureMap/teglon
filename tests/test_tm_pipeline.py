@@ -463,7 +463,8 @@ class TestPointingCLI(unittest.TestCase):
             self.assertEqual(gtm.main(argv), 1)  # parses, then stops at the missing token
 
     def test_list_telescopes_output(self):
-        rows = [[(1, "SWOPE", None, -90.0, 30.0, 2061), (12, "ZTF", 47, -30.0, 90.0, 0)]]
+        rows = [[(1, "SWOPE", None, -90.0, 30.0, 2061, 0.25), (12, "ZTF", 47, -30.0, 90.0, 0, 47.0),
+                 (10, "DLT40", 10, -90.0, 90.0, 0, 0.028)]]
         dh = types.ModuleType("web.src.utilities.Database_Helpers")
         dh.query_db = lambda *a, **k: rows
         with mock.patch.dict(sys.modules, {"web.src.utilities.Database_Helpers": dh}):
@@ -473,13 +474,14 @@ class TestPointingCLI(unittest.TestCase):
             lines = out.getvalue().splitlines()
             self.assertIn("re-run add-telescope --tm-detector-id 47", lines[2])
             self.assertNotIn("re-run", lines[1])  # no TM id -> no add-telescope hint
+            self.assertIn("(galaxy-targeted)", lines[3])  # too small for a grid -> no hint either
 
             out = io.StringIO()
             with redirect_stdout(out):
                 tc.cmd_list_telescopes(self.parser.parse_args(["list-telescopes", "--json"]))
             data = json.loads(out.getvalue())
             self.assertEqual(data["detectors"][1], {"id": 12, "name": "ZTF", "tm_id": 47, "min_dec": -30.0,
-                                                    "max_dec": 90.0, "static_tiles": 0})
+                                                    "max_dec": 90.0, "static_tiles": 0, "galaxy_targeted": False})
 
 
 if __name__ == "__main__":

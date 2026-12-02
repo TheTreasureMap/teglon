@@ -8,10 +8,15 @@ import numpy as np
 from astropy.table import Table
 
 
+def table_file_name(gw_id, detector_name, healpix_file, prob_type="4D", cum_prob=0.9, suffix=""):
+    """The name `extract` gives a detector's table. `suffix` is "_box" and/or "_exclplanned"."""
+    return "%s_%s_%s_%s_%s%s.txt" % (gw_id, detector_name, prob_type, cum_prob, healpix_file, suffix)
+
+
 def tile_file_path(gw_id, detector_name, healpix_file, exclude_planned=False):
     """The tile file `extract` writes with its default settings (4D, 0.9), which is what `tm-ingest` runs."""
-    return "./web/events/%s/%s_%s_4D_0.9_%s%s.txt" % (gw_id, gw_id, detector_name, healpix_file,
-                                                     "_exclplanned" if exclude_planned else "")
+    return "./web/events/%s/%s" % (gw_id, table_file_name(gw_id, detector_name, healpix_file,
+                                                           suffix="_exclplanned" if exclude_planned else ""))
 
 
 def _clean(value):
@@ -34,6 +39,7 @@ def tile_file_to_json(path):
         "generated_at": datetime.fromtimestamp(os.path.getmtime(path), tz=timezone.utc)
                                 .strftime("%Y-%m-%dT%H:%M:%SZ"),
         "detector": settings.get("TELESCOPE"),
+        "targets": settings.get("TARGETS", "tiles"),
         "band": settings.get("A_LAMBDA_BAND"),
         "prob_type": settings.get("PROB_TYPE"),
         "cum_prob": _clean(settings.get("CUM_PROB")),
