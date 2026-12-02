@@ -462,8 +462,23 @@ class TestPointingCLI(unittest.TestCase):
                 mock.patch.object(gtm.logging, "basicConfig"):
             self.assertEqual(gtm.main(argv), 1)  # parses, then stops at the missing token
 
+    def test_add_telescope_grid_decision(self):
+        # (galaxy_targeted column, --no-grid) -> whether a grid is built
+        for targeted, extra, builds in ((1, [], False), (0, [], True), (None, [], True), (None, ["--no-grid"], False)):
+            dh = types.ModuleType("web.src.utilities.Database_Helpers")
+            dh.query_db = lambda q, **k: [[(0,)]] if "COUNT(*)" in q[0] else \
+                [[(5, "D", 0)]] if "MIN(FieldName)" in q[0] else [[(5, "D", targeted)]]
+            teglon = mock.Mock()
+            with mock.patch.dict(sys.modules, {"web.src.utilities.Database_Helpers": dh}), \
+                    mock.patch.object(tc, "_teglon", return_value=teglon), mock.patch.object(tc, "_banner"):
+                a = self.parser.parse_args(["add-telescope", "--tm-detector-id", "47"] + extra)
+                self.assertEqual(tc.cmd_add_telescope(a), 0)
+            self.assertEqual(teglon.add_static_grid.called, builds, (targeted, extra))
+
     def test_list_telescopes_output(self):
-        rows = [[(1, "SWOPE", None, -90.0, 30.0, 2061), (12, "ZTF", 47, -30.0, 90.0, 0)]]
+        # The last column is GALAXY_TARGETED_SQL: NULL when the detector's Area is NULL.
+        rows = [[(1, "SWOPE", None, -90.0, 30.0, 2061, 0), (12, "ZTF", 47, -30.0, 90.0, 0, 0),
+                 (10, "DLT40", 10, -90.0, 90.0, 0, 1), (11, "NOAREA", 11, -90.0, 90.0, 0, None)]]
         dh = types.ModuleType("web.src.utilities.Database_Helpers")
         dh.query_db = lambda *a, **k: rows
         with mock.patch.dict(sys.modules, {"web.src.utilities.Database_Helpers": dh}):
@@ -473,13 +488,15 @@ class TestPointingCLI(unittest.TestCase):
             lines = out.getvalue().splitlines()
             self.assertIn("re-run add-telescope --tm-detector-id 47", lines[2])
             self.assertNotIn("re-run", lines[1])  # no TM id -> no add-telescope hint
+            self.assertIn("(galaxy-targeted)", lines[3])  # too small for a grid -> no hint either
+            self.assertIn("re-run add-telescope --tm-detector-id 11", lines[4])  # unknown area -> not galaxy-targeted
 
             out = io.StringIO()
             with redirect_stdout(out):
                 tc.cmd_list_telescopes(self.parser.parse_args(["list-telescopes", "--json"]))
             data = json.loads(out.getvalue())
             self.assertEqual(data["detectors"][1], {"id": 12, "name": "ZTF", "tm_id": 47, "min_dec": -30.0,
-                                                    "max_dec": 90.0, "static_tiles": 0})
+                                                    "max_dec": 90.0, "static_tiles": 0, "galaxy_targeted": False})
 
 
 if __name__ == "__main__":

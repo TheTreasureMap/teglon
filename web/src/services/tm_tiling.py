@@ -7,6 +7,7 @@ import os
 import time
 
 from web.src.output.tiles_json import tile_file_path
+from web.src.services.galaxy_mode import GALAXY_TARGETED_SQL, GRIDDED_SQL
 from web.src.utilities.Database_Helpers import query_db
 from web.src.utilities.filesystem_utilties import write_atomically
 from web.src.utilities.get_TM_pointings import (SKIP_TM_INSTRUMENT_IDS, TM_SOURCE_PLANNED, latest_map,
@@ -16,10 +17,11 @@ CONTOUR_COLORS = {50: "#e6194B", 90: "#f58231"}
 
 
 def detector_for_instrument(instrument_id):
-    """(Detector.id, Name) of the Teglon telescope for a Treasure Map instrument id, if it has a tile grid; else None."""
-    rows = query_db(["SELECT d.id, d.Name FROM Detector d WHERE d.TM_id = %d AND EXISTS "
-                     "(SELECT 1 FROM StaticTile st WHERE st.Detector_id = d.id);" % int(instrument_id)])[0]
-    return (int(rows[0][0]), rows[0][1]) if rows else None
+    """(Detector.id, Name, gridded) of the Teglon telescope for a Treasure Map instrument id, if it is ready for
+    suggestions: it has a tile grid, or is galaxy-targeted. Else None."""
+    rows = query_db(["SELECT d.id, d.Name, %s FROM Detector d WHERE d.TM_id = %d AND (%s OR %s) ORDER BY 3 DESC, d.id;"
+                     % (GRIDDED_SQL, int(instrument_id), GRIDDED_SQL, GALAXY_TARGETED_SQL)])[0]
+    return (int(rows[0][0]), rows[0][1], bool(rows[0][2])) if rows else None
 
 
 def table_is_current(path, graceid):
@@ -28,23 +30,26 @@ def table_is_current(path, graceid):
 
 
 def ensure_telescope(instrument_id):
-    """(Detector.id, Name) for a Treasure Map instrument, first adding it to Teglon and building its tile grid
-    (`teglon add-telescope`) if needed. Slow the first time (minutes, longer for small fields of view).
-    Raises RuntimeError for non-photometric instruments or if adding it fails."""
+    """(Detector.id, Name, gridded) for a Treasure Map instrument, first adding it to Teglon if needed
+    (`teglon add-telescope`, which builds a tile grid unless the field of view is below GALAXY_MODE_MAX_AREA;
+    building one takes minutes). Raises RuntimeError for non-photometric instruments or if adding it fails."""
     from web.src.services.teglon_cli import build_parser
 
     detector = detector_for_instrument(instrument_id)
-    if detector:
+    if detector and detector[2]:
         return detector
     token, endpoint = treasuremap_settings()
     info = tm_get(endpoint, "instruments", {"api_token": token, "id": instrument_id})
     kind = str((info or [{}])[0].get("instrument_type", "")).lower()   # e.g. "photometric", "spectroscopic"
     if instrument_id in SKIP_TM_INSTRUMENT_IDS or "spectro" in kind or kind == "2":
         raise RuntimeError("Teglon only tiles photometric (UV/optical/IR) instruments.")
+    if detector:
+        return detector
     args = build_parser().parse_args(["add-telescope", "--tm-detector-id", str(instrument_id)])
-    if args.func(args) != 0 or detector_for_instrument(instrument_id) is None:
+    detector = detector_for_instrument(instrument_id) if args.func(args) == 0 else None
+    if detector is None:
         raise RuntimeError("Adding instrument %d to Teglon failed; see the Teglon log." % instrument_id)
-    return detector_for_instrument(instrument_id)
+    return detector
 
 
 def write_suggested_pointings(graceid, instrument_id, exclude_planned=False):
@@ -54,11 +59,12 @@ def write_suggested_pointings(graceid, instrument_id, exclude_planned=False):
     Raises RuntimeError on failure."""
     from web.src.services.teglon import Teglon
 
-    detector_id, detector_name = ensure_telescope(instrument_id)
+    detector_id, detector_name, gridded = ensure_telescope(instrument_id)
     map_id, healpix_file = latest_map(graceid)
     if map_id is None:
         raise RuntimeError("Teglon hasn't processed this event yet")
-    Teglon().link_detector_to_map(map_id, detector_id)
+    if gridded:
+        Teglon().link_detector_to_map(map_id, detector_id)
     if exclude_planned and sync_pointings([graceid], status="planned") != 0:
         raise RuntimeError("Syncing planned pointings from Treasure Map failed; see the Teglon log.")
     if Teglon().extract_tiles(gw_id=graceid, healpix_file=healpix_file, tele=detector_name,
