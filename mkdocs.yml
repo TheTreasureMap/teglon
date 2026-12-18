@@ -10,6 +10,7 @@ nav:
   - First-time install (from scratch): first_time_install.md
   - Quickstart: quickstart.md
   - CLI reference: cli.md
+  - Treasure Map API: api.md
   - Configuration: configuration.md
   - Database: database.md
   - Fresh DB bootstrap: bootstrap.md

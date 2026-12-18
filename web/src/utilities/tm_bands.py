@@ -1,10 +1,12 @@
-"""Treasure Map band name -> Teglon `Band.Name`.
+"""Treasure Map band name -> Teglon `Band.Name`, and Treasure Map depths -> AB magnitudes.
 
 Kept dependency-free so both the loader (load_observed_tiles.py) and the cron sync (get_TM_pointings.py)
 agree on which pointings are loadable. Adjust the right-hand side to match the names in your Teglon
 `Band` table. A TM band that isn't listed is used as-is (useful if your Band table already uses
 TM-style names).
 """
+
+import math
 
 TM_TO_TEGLON_BAND = {
     "U": "Landolt U",
@@ -52,9 +54,21 @@ VEGA_TO_AB = {
 }
 
 
-def vega_to_ab_offset(teglon_band):
-    """m_AB - m_Vega for a Teglon band name, or None if there's no known offset."""
-    return VEGA_TO_AB.get(teglon_band)
+def depth_to_ab_mag(depth, depth_unit, teglon_band=None):
+    """A Treasure Map depth as an AB magnitude, or None if it can't be converted."""
+    if depth is None:
+        return None
+    unit = str(depth_unit or "").lower()
+    depth = float(depth)
+    if "ab_mag" in unit:
+        return depth
+    if "flux_jy" in unit:
+        return -2.5 * math.log10(depth / 3631.0) if depth > 0 else None
+    if "vega_mag" in unit:
+        offset = VEGA_TO_AB.get(teglon_band)
+        return None if offset is None else depth + offset
+    # flux_erg needs a bandpass; skip rather than guess.
+    return None
 
 
 def teglon_band_name(tm_band):

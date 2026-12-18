@@ -7,22 +7,23 @@
 # docker/teglon_worker/Dockerfile is the local dev image, which mounts the repo instead.
 FROM python:3.11-slim-bookworm
 
-RUN apt-get update \
- && apt-get install -y --no-install-recommends build-essential pkg-config default-libmysqlclient-dev \
- && rm -rf /var/lib/apt/lists/*
-
 WORKDIR /app
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PYTHONPATH=/app \
     DUSTMAPS_CONFIG_FNAME=/dustmaps/dustmaps_config.json
 
-COPY pyproject.toml README.md ./
-COPY web ./web
-RUN pip install --no-cache-dir ".[api]"
-COPY . .
+# Dependencies only (the code runs from /app via PYTHONPATH), so code changes don't reinstall them. The compilers
+# only build mysqlclient, so they're removed in the same layer.
+COPY pyproject.toml README.md LICENSE ./
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends build-essential pkg-config default-libmysqlclient-dev \
+ && pip install --no-cache-dir ".[api]" \
+ && apt-get purge -y --auto-remove build-essential pkg-config \
+ && rm -rf /var/lib/apt/lists/* build *.egg-info
 
-RUN useradd --uid 1000 --create-home teglon && chown -R teglon /app
+RUN useradd --uid 1000 --create-home teglon
+COPY --chown=teglon . .
 USER teglon
 
 EXPOSE 8000
-# One worker: the API keeps its run records in memory (see web/project/__init__.py).
-CMD ["uvicorn", "web.project:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]
+# One worker: the API keeps its run records in memory (see web/api.py).
+CMD ["uvicorn", "web.api:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]

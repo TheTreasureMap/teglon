@@ -11,12 +11,7 @@ re-weighted skymap, then tiles it with each telescope's field of view to output 
 telescope pointings** — answering *where should we look first to find the
 electromagnetic counterpart?* 
 
-
 ![](teglon_pipeline_version2.png)
-
-
-
-
 
 
 

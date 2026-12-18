@@ -7,16 +7,14 @@ from datetime import datetime, timezone
 import numpy as np
 from astropy.table import Table
 
-
-def table_file_name(gw_id, detector_name, healpix_file, prob_type="4D", cum_prob=0.9, suffix=""):
-    """The name `extract` gives a detector's table. `suffix` is "_box" and/or "_exclplanned"."""
-    return "%s_%s_%s_%s_%s%s.txt" % (gw_id, detector_name, prob_type, cum_prob, healpix_file, suffix)
+from web.src.utilities.filesystem_utilties import event_path, table_file_name, table_suffix
 
 
 def tile_file_path(gw_id, detector_name, healpix_file, exclude_planned=False):
-    """The tile file `extract` writes with its default settings (4D, 0.9), which is what `tm-ingest` runs."""
-    return "./web/events/%s/%s" % (gw_id, table_file_name(gw_id, detector_name, healpix_file,
-                                                           suffix="_exclplanned" if exclude_planned else ""))
+    """The table `tm-ingest` and the API write for a detector: default settings (4D, 0.9), observed sky excluded."""
+    return event_path(gw_id, table_file_name(gw_id, detector_name, healpix_file,
+                                             suffix=table_suffix(exclude_observed=True,
+                                                                 exclude_planned=exclude_planned)))
 
 
 def _clean(value):

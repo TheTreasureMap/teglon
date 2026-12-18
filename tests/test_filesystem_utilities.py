@@ -3,7 +3,7 @@ import stat
 import tempfile
 import unittest
 
-from web.src.utilities.filesystem_utilties import write_atomically
+from web.src.utilities.filesystem_utilties import table_suffix, write_atomically
 
 
 class TestWriteAtomically(unittest.TestCase):
@@ -42,6 +42,14 @@ class TestWriteAtomically(unittest.TestCase):
         with open(self.path) as fh:
             self.assertEqual(fh.read(), "old")
         self.assertEqual(os.listdir(self.tmp.name), ["table.txt"])
+
+
+class TestTableSuffix(unittest.TestCase):
+    def test_each_option_gets_its_own_file(self):
+        self.assertEqual(table_suffix(), "")
+        self.assertEqual(table_suffix(exclude_observed=True), "_exclobs")
+        self.assertEqual(table_suffix(exclude_planned=True), "_exclplanned")   # implies exclude_observed
+        self.assertEqual(table_suffix(True, True, True), "_box_exclplanned")
 
 
 if __name__ == "__main__":

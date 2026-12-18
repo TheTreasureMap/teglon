@@ -11,15 +11,18 @@ and the observed-tile loader are replaced with in-memory fakes where needed).
 | File | Covers |
 |------|--------|
 | `tests/test_new_functions.py` | CLI helpers + wiring: `delete-event`/`setup` default to a dry-run, detector geometry validation, 4D map reconstruction, credible areas, automatic static-grid prefixes |
-| `tests/test_tm_pipeline.py` | Treasure Map pointings: band mapping, `get_TM_pointings` sync (one query/load per event, re-runs load nothing, planned pointings replaced/superseded/cleared, token never in errors), `GetTreasureMapData` step order, TM pointing → tile conversion, `load-obs`/`extract`/`clear-planned`/`list-telescopes` wiring |
+| `tests/test_tm_pipeline.py` | Treasure Map pointings: band mapping, depth → AB conversion, pointing → tile-row conversion, `get_TM_pointings` sync (one query/load per event, re-runs load nothing, cancelled and completed plans removed, token never in errors), `GetTreasureMapData` step order and plan retries, `extract`/`sync-pointings`/`add-telescope`/`list-telescopes` wiring |
+| `tests/test_api.py` | The gwtm-facing API (`web/api.py`): token checks, input validation, setup and planned runs, `/health` and `/live`, coverage contours |
+| `tests/test_galaxy_mode.py` | Galaxy-targeted instruments: `ensure_telescope`, which query `extract` runs per detector, table metadata |
+| `tests/test_filesystem_utilities.py` | Atomic table writes and table-name suffixes |
 
 ```bash
-# inside the Docker image (production runtime; nothing is skipped)
+# inside the dev Docker image (the API tests are skipped: it has no fastapi/httpx)
 ./teglon test                                   # = unittest discover -s tests -v
 ./teglon test -k TestSyncPointings              # extra args go to unittest
 
-# host (no MySQL drivers or healpy needed; the 4 TM-conversion tests that need
-# healpy are skipped)
+# host or CI (no MySQL drivers needed; tests whose dependencies aren't installed are skipped;
+# `pip install ".[api]" httpx` runs them all, as CI does)
 PYTHONPATH="$PWD" python -m unittest discover -s tests -v
 ```
 
@@ -34,8 +37,6 @@ docker compose -p teglon --env-file docker/.env -f docker/docker-compose.yml \
 
 Use the same `-p` as `COMPOSE_PROJECT_NAME` in `docker/.env` (what `./teglon`
 uses); a different project name starts a second `gw_db` that collides on the DB port.
-
-New test files are picked up automatically if they're named `tests/test*.py`.
 
 ## 3-event integration test (observational mode)
 
@@ -79,7 +80,7 @@ that has both a Treasure Map id and a static grid:
 ./teglon sync-pointings S250206dm               # completed pointings
 ./teglon sync-pointings S250206dm               # re-run: every telescope "up to date"
 
-./teglon extract S250206dm                      # logs "Excluding N already-imaged map pixels (2D prob: ...)"
+./teglon extract S250206dm --exclude-observed   # logs "Excluding N already-imaged map pixels (2D prob: ...)"
 ./teglon plot S250206dm                         # one panel per telescope with a tile file
 ```
 
@@ -96,20 +97,20 @@ SELECT COUNT(DISTINCT HealpixPixel_id) FROM ObservedTile_HealpixPixel ot_hp
 ```
 
 Pass criteria: the second sync loads nothing; `extract` excludes a non-zero number
-of pixels; re-running one telescope with `./teglon extract S250206dm --tele <Name> --include-observed`
-ranks the already-imaged fields back in (that overwrites its tile file, so re-run
-without the flag afterwards).
+of pixels; re-running one telescope with `./teglon extract S250206dm --tele <Name>`
+(no `--exclude-observed`) ranks the already-imaged fields back in.
 
 Planned pointings (optional):
 
 ```bash
 ./teglon sync-pointings S250206dm --status planned
 ./teglon extract S250206dm --exclude-planned    # writes *_exclplanned.txt alongside the normal files
-./teglon clear-planned S250206dm                # removes only the planned rows
 ```
 
+The next planned sync replaces the planned rows; a completed sync removes any that have since been observed.
+
 The whole cron flow for one event (load new event → sync pointings → extract → plot)
-is `./teglon tm-ingest --gw-id S250206dm --planned`.
+is `./teglon tm-ingest --gw-id S250206dm`.
 
 ### Running a second instance side-by-side
 

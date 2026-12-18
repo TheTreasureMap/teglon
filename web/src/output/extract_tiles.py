@@ -19,8 +19,9 @@ if __name__ == "__main__":
                       help='''Telescope abbreviation for the telescope to extract files for. Default: `a`.
                               Available: (s:Swope, t:Thacher, n:Nickel, t80: T80S_T80S-Cam, nf:NEWFIRM, a:All). If `All`
                               selected,combination plot is generated (vs single plot).''')
-    parser.add_argument('--band', default="r", type=str,
-                      help='Only used if `tele` specified. Default: `r`. Available: (g, r, i, z, I, J)')
+    parser.add_argument('--band', default=None, type=str,
+                      help='Default: the detector\'s usual band (J for NEWFIRM, I for T80S), else `r`. '
+                           'Available: (g, r, i, z, I, J)')
     parser.add_argument('--extinct', default=0.5, type=float,
                       help='''Extinction in mags in the specified band(s) to be less than. Default: 0.5 mag.
                       Must be > 0.0''')
@@ -46,9 +47,12 @@ if __name__ == "__main__":
                       help='''Optional, decimal format. Must be If specified, `min_ra`, `max_ra`, `min_dec`,
                       and `max_dec` are all required. `min_dec` must be >= -90.0 and < `max_dec`. Within the defined
                       box, tiles will be extracted within a given telescope's declination limits.''')
-    parser.add_argument('--include_observed', dest='exclude_observed', action='store_false', default=True,
-                      help='''Optional. Keep map pixels already covered by ingested pointings (ObservedTile). By
-                      default they are excluded so suggested pointings only cover un-imaged sky.''')
+    parser.add_argument('--exclude_observed', action='store_true', default=False,
+                      help='''Optional. Leave out map pixels already covered by ingested pointings (ObservedTile), so
+                      suggested pointings only cover un-imaged sky.''')
+    parser.add_argument('--exclude_planned', action='store_true', default=False,
+                      help='''Optional. Implies --exclude_observed, and also leaves out pixels covered by planned
+                      Treasure Map pointings. Writes a separate `_exclplanned` table so the completed-only one is kept.''')
 
     args = parser.parse_args()
     teglon.extract_tiles(**vars(args))

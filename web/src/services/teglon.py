@@ -4,6 +4,7 @@ import os.path
 import pprint
 import sys
 import csv
+import tempfile
 from datetime import datetime, timezone, timedelta
 from collections import OrderedDict
 import psutil
@@ -44,8 +45,9 @@ from web.src.objects.Pixel_Element import *
 from web.src.utilities.Database_Helpers import *
 from web.src.utilities.filesystem_utilties import *
 from web.src.utilities.HEALPix_Helpers import *
-from web.src.output.tiles_json import table_file_name
 from web.src.services.galaxy_mode import GALAXY_TARGETED_SQL, GRIDDED_SQL
+from web.src.utilities.filesystem_utilties import table_file_name, table_suffix
+from web.src.utilities.tm_sources import NOT_PLANNED_SQL
 from ligo.skymap.postprocess.util import find_greedy_credible_levels
 
 from configparser import RawConfigParser
@@ -81,12 +83,19 @@ def initialize_tile(tile):
     return tile
 
 
-def read_skymap(path):
-    """Read a HEALPix skymap as ((prob, distmu, distsigma, distnorm), header) in RING ordering.
+def initialized_static_tiles(detector, nside):
+    """The detector's StaticTiles at `nside`, with their enclosed pixels computed in parallel."""
+    tiles = [Tile(central_ra_deg=float(r[1]), central_dec_deg=float(r[2]), detector=detector, nside=nside,
+                  tile_id=int(r[0]), tile_mwe=float(r[3]))
+             for r in query_db(["SELECT id, RA, _Dec, EBV FROM StaticTile WHERE Detector_id = %s;"],
+                               params_list=[(detector.id,)])[0]]
+    with Pool() as pool:
+        return pool.map(initialize_tile, tiles)
 
-    Multi-order (NUNIQ) maps such as `bayestar.multiorder.fits` -- what O4 alerts link to -- can't be read by
-    healpy.read_map; they're flattened with ligo.skymap at their finest resolution (load_map then rescales to
-    NSIDE 256 unless in analysis mode). `header` is the FITS header's (key, value) pairs either way."""
+
+def read_skymap(path):
+    """((prob, distmu, distsigma, distnorm), header) in RING ordering. healpy can't read multi-order (NUNIQ) maps,
+    which O4 alerts link to, so those are flattened with ligo.skymap at their finest resolution."""
     with fits.open(path) as hdul:
         hdr = hdul[1].header
         is_multiorder = str(hdr.get("ORDERING", "")).strip().upper() == "NUNIQ"
@@ -181,9 +190,8 @@ class Teglon:
 
     @staticmethod
     def extract_all_detector_names(event_dir, gw_id, healpix_file):
-        """The detectors `extract --tele a` writes tables for: every detector with a grid (Treasure Map ones first),
-        NICKEL, and each galaxy-targeted Treasure Map detector that already has a table for this event, either kind
-        (one the API was asked for), so new pointings refresh it."""
+        """The detectors `extract --tele a` writes tables for: gridded detectors (Treasure Map ones first), NICKEL,
+        and galaxy-targeted Treasure Map detectors that already have a table for this event."""
         names = [row[0] for row in query_db(["""
             SELECT d.Name FROM Detector d WHERE %s ORDER BY d.TM_id IS NULL, d.id;""" % GRIDDED_SQL])[0]]
         if "NICKEL" not in names:
@@ -192,14 +200,15 @@ class Teglon:
             SELECT d.Name FROM Detector d WHERE d.TM_id IS NOT NULL AND %s ORDER BY d.id;""" % GALAXY_TARGETED_SQL])[0]
                   if row[0] not in names and any(
                       os.path.exists(os.path.join(event_dir, table_file_name(gw_id, row[0], healpix_file, suffix=s)))
-                      for s in ("", "_exclplanned"))]
+                      for s in ("", "_exclobs", "_exclplanned"))]
         return names
 
     def extract_tiles(self, gw_id, healpix_dir='./web/events/{GWID}', healpix_file="bayestar.fits.gz", tele="a", band=None,
                       extinct=0.5, prob_type="4D", cum_prob=0.9, num_tiles=1000, min_ra=-1.0, max_ra=-1.0, max_dec=-1.0,
-                      min_dec=-1.0, exclude_observed=True, exclude_planned=False):
+                      min_dec=-1.0, exclude_observed=False, exclude_planned=False):
 
         t1 = time.time()
+        exclude_observed = exclude_observed or exclude_planned
 
         # Valid prob types
         _4D = "4D"
@@ -258,7 +267,6 @@ class Teglon:
             is_error = True
             _print("Telescope selection is required.")
 
-        # No band: each detector's default_settings band, else r.
         if band is not None and band not in band_mapping:
             is_error = True
             _print("Invalid band selection. Available bands: %s" % band_mapping.keys())
@@ -492,7 +500,7 @@ class Teglon:
             WHERE hp.HealpixMap_id = {healpix_map_id}
         '''
 
-        planned_source_filter = "AND (ot.Source IS NULL OR ot.Source <> 'TreasureMap-planned')"
+        planned_source_filter = "AND " + NOT_PLANNED_SQL
 
         galaxies_box_addendum = '''
             AND g.RA BETWEEN {min_ra} AND {max_ra}
@@ -502,7 +510,6 @@ class Teglon:
         healpix_map_id = int(query_db([healpix_map_select], params_list=[(gw_id, healpix_file)])[0][0][0])
 
         # region Query Builder
-        #
         tile_cum_prob_cut = cum_prob
         tile_observed_filter = ""
         galaxy_observed_filter = ""
@@ -520,13 +527,13 @@ class Teglon:
             _print("Excluding %s already-%s map pixels (2D prob: %0.4f, 4D prob: %0.4f)" %
                     (int(observed_summary[0]), "imaged/planned" if exclude_planned else "imaged",
                     float(observed_summary[1]), float(observed_summary[2])))
-            # Change so that cum_prob is "of what is left to cover", so that it can always reach the mark, even with many observed tiles
+            # cum_prob is a fraction of the probability not yet covered, so the cut stays reachable when much is observed.
             map_total = query_db([map_total_prob_select.format(healpix_map_id=healpix_map_id)])[0][0]
             col = 2 if prob_type == _4D else 1
             total_prob = float(map_total[col - 1])
             observed_prob = float(observed_summary[col])
             if total_prob > 0.0:
-                observed_frac = min(max(observed_prob / total_prob, 0.0), 1.0)
+                observed_frac = min(observed_prob / total_prob, 1.0)
                 tile_cum_prob_cut = cum_prob * (1.0 - observed_frac)
                 _print("%0.4f of the %s probability already covered; cumulative cut %s of the remainder -> %0.4f" % (observed_frac, prob_type, cum_prob, tile_cum_prob_cut))
 
@@ -589,16 +596,11 @@ class Teglon:
         # endregion
 
         # Execute queries and build ECSV output
-        box_query_addendum = ""
-        if is_box_query:
-            box_query_addendum = "_box"
-        if exclude_observed and exclude_planned:
-            # Separate file so it doesn't overwrite the completed-only tiles.
-            box_query_addendum += "_exclplanned"
+        suffix = table_suffix(is_box_query, exclude_observed, exclude_planned)
         for (detector_name, band_name, band_F99, galaxy_targeted), query in queries_to_execute.items():
             query_results = query_db([query])[0]
             file_output = os.path.join(formatted_healpix_dir, table_file_name(
-                gw_id, detector_name, healpix_file, prob_type, cum_prob, box_query_addendum))
+                gw_id, detector_name, healpix_file, prob_type, cum_prob, suffix))
 
             cols = ['Field_Name', 'RA', 'Dec', 'Prob', 'Percentile', 'EBV', 'A_lambda', 'Lum_Dist', 'B_mag', 'K_mag']
             dtype = ['U64', 'f8', 'f8', 'f8', 'f8', 'f8', 'f8', 'f8', 'f8', 'f8']
@@ -637,7 +639,7 @@ class Teglon:
             comments["EXTINCT_THRESH"] = extinct
             comments["PROB_TYPE"] = prob_type
             comments["CUM_PROB"] = cum_prob
-            comments["CUM_PROB_CUT"] = tile_cum_prob_cut
+            comments["CUM_PROB_CUT"] = None if galaxy_targeted else tile_cum_prob_cut
             comments["NUM_TILES"] = num_tiles
             comments["BOX_QUERY"] = is_box_query
             comments["MIN_RA"] = min_ra
@@ -645,7 +647,7 @@ class Teglon:
             comments["MIN_DEC"] = min_dec
             comments["MAX_DEC"] = max_dec
             comments["EXCLUDE_OBSERVED"] = exclude_observed
-            comments["EXCLUDE_PLANNED"] = exclude_observed and exclude_planned
+            comments["EXCLUDE_PLANNED"] = exclude_planned
             s = ""
             for arg in sys.argv:
                 s = s + arg + " "
@@ -765,7 +767,7 @@ class Teglon:
 
     #     # Generate all plottable assets
     #     healpix_map_select = "SELECT id, RescaledNSIDE, t_0 FROM HealpixMap WHERE GWID = '%s' and Filename = '%s'"
-    #     healpix_map_result = query_db([healpix_map_select], params_list=[(gw_id, healpix_file)])[0][0]
+    #     healpix_map_result = query_db([healpix_map_select % (gw_id, healpix_file)])[0][0]
     #     healpix_map_id = int(healpix_map_result[0])
     #     healpix_map_event_time = Time(healpix_map_result[2], format="gps")
     #     healpix_map_nside = int(healpix_map_result[1])
@@ -867,7 +869,7 @@ class Teglon:
 
     #         plot_ax = plot_axes[detector_name]
 
-    #         detector_result = query_db([detector_select_by_name], params_list=[(detector_name,)])[0][0]
+    #         detector_result = query_db([detector_select_by_name % detector_name])[0][0]
     #         detector_id = int(detector_result[0])
     #         detector_name = detector_result[1]
     #         detector_poly = detector_result[8]
@@ -961,8 +963,7 @@ class Teglon:
             "SWOPE": EarthLocation(lat=-29.0182 * u.deg, lon=-70.6926 * u.deg, height=2402 * u.m),
             "THACHER": EarthLocation(lat=34.46479 * u.deg, lon=-121.6431 * u.deg, height=630.0 * u.m),
             "NICKEL": EarthLocation(lat=37.3414 * u.deg, lon=-121.6429 * u.deg, height=1283 * u.m),
-            # Both at Cerro Tololo (CTIO); west longitudes are negative. T80S previously had its longitude in the
-            # latitude slot (-70.8), where the Sun never sets below -18 deg and the Sun contours failed.
+            # Both at Cerro Tololo (CTIO); west longitudes are negative.
             "T80S_T80S-Cam": EarthLocation(lat=-30.16967 * u.deg, lon=-70.80653 * u.deg, height=2207.0 * u.m),
             "NEWFIRM": EarthLocation(lat=-30.16967 * u.deg, lon=-70.80653 * u.deg, height=2207.0 * u.m),
         }
@@ -1009,11 +1010,14 @@ class Teglon:
     
         tile_files = {}
         if plot_all:
-            # Each detector's default (4D, 0.9) table, for the same detectors `extract --tele a` writes.
+            # Each detector's default (4D, 0.9) table, with or without observed sky excluded, whichever
+            # `extract --tele a` wrote last.
             for detect_val in self.extract_all_detector_names(formatted_healpix_dir, gw_id, healpix_file):
-                detect_file = os.path.join(formatted_healpix_dir, table_file_name(gw_id, detect_val, healpix_file))
-                if os.path.exists(detect_file):
-                    tile_files[detect_val] = detect_file
+                candidates = [os.path.join(formatted_healpix_dir, table_file_name(gw_id, detect_val, healpix_file,
+                                                                                  suffix=s)) for s in ("", "_exclobs")]
+                existing = [f for f in candidates if os.path.exists(f)]
+                if existing:
+                    tile_files[detect_val] = max(existing, key=os.path.getmtime)
 
             if len(tile_files) == 0:
                 _print("No tile files found for %s in `%s`; run `extract` first." % (gw_id, formatted_healpix_dir))
@@ -1941,7 +1945,6 @@ class Teglon:
 
             # select_detector_id = "SELECT id, Name, Deg_width, Deg_height, Deg_radius, Area FROM Detector WHERE Name='%s'"
             select_detector = "SELECT id, Name, ST_AsText(Poly) FROM Detector WHERE Name='%s';"
-            tile_select = "SELECT id, Detector_id, FieldName, RA, _Dec, Coord, Poly, EBV, N128_SkyPixel_id FROM StaticTile WHERE Detector_id = %s;"
             tile_pixel_upload_csv = "%s/%s_tile_pixel_upload.csv" % (formatted_healpix_dir, gw_id)
 
             tile_pixel_data = []
@@ -1980,23 +1983,8 @@ class Teglon:
                 _print("##### DO %s ######" % det_name)
                 detector_vertices = Detector.get_detector_vertices_from_teglon_db(det_poly)
                 detector = Detector(det_name, detector_vertices, detector_id=det_id)
-                static_tile_rows = query_db([tile_select % det_id])[0]
-
-                tiles = []
-                for r in static_tile_rows:
-                    t = Tile(central_ra_deg=float(r[3]), central_dec_deg=float(r[4]), detector=detector,
-                             nside=map_nside, tile_id=int(r[0]), tile_mwe=float(r[7]))
-                    tiles.append(t)
-
-                _print("freeing `static_tile_rows`...")
-                del static_tile_rows
-
                 t1 = time.time()
-                with Pool() as pool:
-                    initialized_tiles = pool.map(initialize_tile, tiles)
-
-                _print("freeing `tiles`...")
-                del tiles
+                initialized_tiles = initialized_static_tiles(detector, map_nside)
                 t2 = time.time()
 
                 _print("\n********* start DEBUG ***********")
@@ -2755,15 +2743,12 @@ class Teglon:
             _print("********* end DEBUG ***********\n")
 
     def link_detector_to_map(self, healpix_map_id, detector_id):
-        """Link one detector's static tiles to an already-loaded map (the StaticTile_HealpixPixel rows load_map
-        builds for every gridded detector). A telescope added after a map was loaded gets tiles on it this way,
-        without reloading the map, which would delete the observations loaded against it. Does nothing if the
+        """Link one detector's static tiles to an already-loaded map, so a telescope added after the map was loaded
+        gets tiles without reloading the map (which deletes the observations loaded against it). Does nothing if the
         detector is already linked to the map. Returns the number of rows added."""
-        import tempfile
-
         linked = query_db(["""SELECT 1 FROM StaticTile_HealpixPixel st_hp JOIN StaticTile st ON st.id = st_hp.StaticTile_id
                               WHERE st.Detector_id = %d AND st_hp.HealpixMap_id = %d LIMIT 1;"""
-                           % (detector_id, healpix_map_id)])[0]
+                           % (detector_id, healpix_map_id)], raise_on_error=True)[0]
         if linked:
             return 0
 
@@ -2772,12 +2757,8 @@ class Teglon:
             ["SELECT id, Pixel_Index FROM HealpixPixel WHERE HealpixMap_id = %d;" % healpix_map_id])[0]}
         det = query_db(["SELECT id, Name, ST_AsText(Poly) FROM Detector WHERE id = %d;" % detector_id])[0][0]
         detector = Detector(det[1], Detector.get_detector_vertices_from_teglon_db(det[2]), detector_id=int(det[0]))
-        tiles = [Tile(central_ra_deg=float(r[1]), central_dec_deg=float(r[2]), detector=detector, nside=map_nside,
-                      tile_id=int(r[0]), tile_mwe=float(r[3]))
-                 for r in query_db(["SELECT id, RA, _Dec, EBV FROM StaticTile WHERE Detector_id = %d;" % detector_id])[0]]
-        _print("Linking %d %s tiles to map %d..." % (len(tiles), detector.name, healpix_map_id))
-        with Pool() as pool:
-            tiles = pool.map(initialize_tile, tiles)
+        _print("Linking %s tiles to map %d..." % (detector.name, healpix_map_id))
+        tiles = initialized_static_tiles(detector, map_nside)
 
         rows = [(t.id, pixel_ids[p], healpix_map_id) for t in tiles for p in t.enclosed_pixel_indices if p in pixel_ids]
         if not rows:

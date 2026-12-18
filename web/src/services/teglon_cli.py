@@ -27,6 +27,8 @@ import subprocess
 import sys
 import time
 
+from web.src.utilities.filesystem_utilties import REPO_ROOT
+
 # Logs go through this logger (stderr), controlled by --quiet/--verbose. Structured
 # RESULTS (KEY=value blocks, --json) go to stdout via _emit() so a scheduler can parse
 # them regardless of the log level.
@@ -42,9 +44,6 @@ def _emit(line=""):
 # Stage logic and the existing scripts use paths relative to the repo root
 # (e.g. './web/events/{GWID}', './Settings.ini'). Make sure we run from there
 # regardless of where `teglon` was invoked.
-REPO_ROOT = os.path.dirname(
-    os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-)
 
 
 def _ensure_repo_root():
@@ -165,7 +164,7 @@ def choose_grid_prefix(detector_name, existing_prefixes):
     Tries the name's first letter, then its first two letters, and so on (alphanumerics only, upper-cased).
     Candidates ending in a digit are skipped so the prefix can't run into the 6-digit field index
     (`T80S_T80S-Cam` -> `T`, then `T80S`). If every candidate is taken, a number is appended to the
-    full name. Comparison is case-insensitive. Pure."""
+    full name. Comparison is case-insensitive."""
     letters = "".join(ch for ch in str(detector_name).upper() if ch.isalnum()) or "T"
     taken = {str(p).upper() for p in existing_prefixes}
     for n in range(1, len(letters) + 1):
@@ -331,12 +330,12 @@ def cmd_extract(args):
         )
     if getattr(args, "json", False):
         import glob
+        from web.src.utilities.filesystem_utilties import table_file_name, table_suffix
         d = event_dir(args.gw_id, args.healpix_dir)
-        box = "_box" if all(v != -1 for v in (args.min_ra, args.max_ra, args.min_dec, args.max_dec)) else ""
-        if args.exclude_observed and args.exclude_planned:
-            box += "_exclplanned"
-        pattern = os.path.join(d, "%s_*_%s_%s_%s%s.txt" % (
-            args.gw_id, args.prob_type, args.cum_prob, args.healpix_file, box))
+        suffix = table_suffix(all(v != -1 for v in (args.min_ra, args.max_ra, args.min_dec, args.max_dec)),
+                              args.exclude_observed, args.exclude_planned)
+        pattern = os.path.join(d, table_file_name(args.gw_id, "*", args.healpix_file, args.prob_type,
+                                                  args.cum_prob, suffix))
         out = {"gw_id": args.gw_id, "prob_type": args.prob_type,
                "cum_prob": args.cum_prob, "tile_files": []}
         for f in sorted(glob.glob(pattern)):
@@ -411,22 +410,13 @@ def cmd_run(args):
 
 # --- wrappers around standalone scripts --------------------------------------
 def cmd_load_obs(args):
-    if not args.tile_file and not args.tm_instrument:
-        logger.error("load-obs needs either --tile-file or --tm-instrument.")
-        return 2
     extra = [
         "--gw_id", args.gw_id,
         "--healpix_file", args.healpix_file,
         "--healpix_dir", args.healpix_dir,
         "--tile_dir", args.tile_dir,
+        "--tile_file", args.tile_file,
     ]
-    if args.tile_file:
-        extra += ["--tile_file", args.tile_file]
-    # Treasure Map mode. The API token is read by the loader from TM_API_TOKEN, never passed on argv.
-    if args.tm_instrument:
-        extra += ["--tm_instrument", args.tm_instrument, "--tm_status", args.tm_status]
-    if args.detector_name:
-        extra += ["--detector_name", args.detector_name]
     return _run_script(os.path.join("web", "src", "ingestion", "load_observed_tiles.py"), extra)
 
 
@@ -603,27 +593,9 @@ def cmd_sync_pointings(args):
 
 
 def cmd_tm_ingest(args):
-    """Treasure Map cron flow (GetTreasureMapData.main): new events -> pointings -> extract -> plot."""
-    from web.src.integrations.GetTreasureMapData import main as tm_ingest_main
-    argv = ["--lookback_days", str(args.lookback_days)]
-    if args.gw_id:
-        argv += ["--gw_id", args.gw_id]
-    if args.only_with_pointings:
-        argv.append("--only_with_pointings")
-    if args.skip_pointings:
-        argv.append("--skip_pointings")
-    if args.planned:
-        argv.append("--planned")
-    if args.role != "observation":
-        argv += ["--role", args.role]
-    return tm_ingest_main(argv)
-
-
-def cmd_clear_planned(args):
-    from web.src.utilities.get_TM_pointings import clear_planned
-    n = clear_planned(args.gw_id, args.healpix_file)
-    _banner("Cleared %d planned pointing(s) for %s." % (n, args.gw_id))
-    return 0
+    """Treasure Map cron flow: new events -> pointings -> extract -> plot."""
+    from web.src.integrations.GetTreasureMapData import run
+    return run(args.gw_id, args.lookback_days, args.role)
 
 
 def cmd_delete_event(args):
@@ -684,25 +656,26 @@ def cmd_add_telescope(args):
     geo = normalize_geometry_args(args.geometry, args.width, args.height, args.radius)
     t = _teglon()
     _banner("Adding detector (TM id=%s) ..." % args.tm_detector_id)
-    t.add_detector(tm_detector_id=args.tm_detector_id, min_dec=args.min_dec,
-                   max_dec=args.max_dec, **geo)
+    add_rc = t.add_detector(tm_detector_id=args.tm_detector_id, min_dec=args.min_dec,
+                            max_dec=args.max_dec, **geo)
 
     from web.src.utilities.Database_Helpers import query_db
     from web.src.services.galaxy_mode import GALAXY_MODE_MAX_AREA, GALAXY_TARGETED_SQL
     select = "SELECT d.id, d.Name, %s FROM Detector d " % GALAXY_TARGETED_SQL
     if args.teglon_detector_id is not None:
-        rows = query_db([select + "WHERE d.id = %d;" % args.teglon_detector_id])[0]
+        rows = query_db([select + "WHERE d.id = %s;"], params_list=[(args.teglon_detector_id,)])[0]
     else:
         # add_detector doesn't return the new id; find it by its Treasure Map id (also covers a re-run
         # where the detector already existed).
-        rows = query_db([select + "WHERE d.TM_id = %d ORDER BY d.id;" % args.tm_detector_id])[0]
+        rows = query_db([select + "WHERE d.TM_id = %s ORDER BY d.id;"], params_list=[(args.tm_detector_id,)])[0]
     if len(rows) == 0:
-        logger.error("Detector not found (TM_id=%s, id=%s); can't build its static grid."
-                     % (args.tm_detector_id, args.teglon_detector_id))
+        if add_rc:
+            logger.error("Adding the detector (TM id=%s) failed; see the messages above." % args.tm_detector_id)
+        else:
+            logger.error("Detector not found (TM_id=%s, id=%s); can't build its static grid."
+                         % (args.tm_detector_id, args.teglon_detector_id))
         return 1
     detector_id, detector_name = int(rows[0][0]), rows[0][1]
-
-    n_tiles = int(query_db(["SELECT COUNT(*) FROM StaticTile WHERE Detector_id = %d;" % detector_id])[0][0][0])
 
     if rows[0][2]:   # galaxy-targeted
         logger.info("\nDetector added without a static grid: its field of view is below %s sq deg, too small to "
@@ -713,19 +686,24 @@ def cmd_add_telescope(args):
                     "until you re-run without --no-grid.")
         return 0
 
+    n_tiles = int(query_db(["SELECT COUNT(*) FROM StaticTile WHERE Detector_id = %s;"],
+                            params_list=[(detector_id,)])[0][0][0])
     if n_tiles > 0:
         logger.info("Detector id=%s already has a static grid (%d tiles); not building another." %
                     (detector_id, n_tiles))
         return 0
 
     # Prefixes already used by other detectors' grids (one sample FieldName per detector is enough).
-    existing = {grid_prefix_from_field_name(r[1]): r[0] for r in query_db(
-        ["SELECT Detector_id, MIN(FieldName) FROM StaticTile GROUP BY Detector_id;"])[0]}
+    existing = {grid_prefix_from_field_name(r[0]) for r in query_db(
+        ["SELECT MIN(FieldName) FROM StaticTile GROUP BY Detector_id;"])[0]}
     prefix = args.prefix
     if prefix is None:
         prefix = choose_grid_prefix(detector_name, existing)
         logger.info("Using static-grid prefix `%s` for %s (taken: %s)." %
                     (prefix, detector_name, ", ".join(sorted(existing)) or "none"))
+    elif prefix[-1].isdigit():
+        logger.error("Prefix `%s` ends in a digit, which would run into the grid's field numbers." % prefix)
+        return 1
     elif prefix.upper() in {p.upper() for p in existing}:
         logger.error("Prefix `%s` is already used by another detector's grid; pick another or omit --prefix "
                      "to choose one automatically." % prefix)
@@ -991,11 +969,11 @@ def build_parser():
     p.add_argument("--max-ra", dest="max_ra", type=float, default=-1.0)
     p.add_argument("--min-dec", dest="min_dec", type=float, default=-1.0)
     p.add_argument("--max-dec", dest="max_dec", type=float, default=-1.0)
-    p.add_argument("--include-observed", dest="exclude_observed", action="store_false", default=True,
-                   help="Keep map pixels already covered by ingested pointings (excluded by default).")
+    p.add_argument("--exclude-observed", dest="exclude_observed", action="store_true",
+                   help="Leave out map pixels already covered by ingested pointings.")
     p.add_argument("--exclude-planned", dest="exclude_planned", action="store_true",
-                   help="Also skip pixels covered by planned Treasure Map pointings (other groups' plans). "
-                        "Writes *_exclplanned.txt so the completed-only tiles are kept.")
+                   help="Implies --exclude-observed, and also leaves out pixels covered by planned Treasure Map "
+                        "pointings (other groups' plans). Writes *_exclplanned.txt so the completed-only tiles are kept.")
     p.add_argument("--json", action="store_true", help="Emit a JSON summary of the tile files.")
     p.set_defaults(func=cmd_extract)
 
@@ -1015,15 +993,8 @@ def build_parser():
     p = sub.add_parser("load-obs", help="Ingest community/observed tiles into the DB")
     _add_common_event_args(p)
     p.add_argument("--tile-dir", dest="tile_dir", default="./web/events/{GWID}/observed_tiles")
-    p.add_argument("--tile-file", dest="tile_file", default="",
-                   help="File of observed tiles to import (or use --tm-instrument).")
-    p.add_argument("--tm-instrument", dest="tm_instrument", default="",
-                   help="Treasure Map instrument id/name: pull pointings from Treasure Map instead of a file. "
-                        "Reads the token from the TM_API_TOKEN env var.")
-    p.add_argument("--tm-status", dest="tm_status", default="completed", choices=["completed", "planned"],
-                   help="Planned pointings are tagged so they can be cleared with `clear-planned`.")
-    p.add_argument("--detector-name", dest="detector_name", default="",
-                   help="Teglon Detector.Name to load the pointings under.")
+    p.add_argument("--tile-file", dest="tile_file", required=True,
+                   help="File of observed tiles to import.")
     p.set_defaults(func=cmd_load_obs)
 
     # efficiency
@@ -1078,8 +1049,8 @@ def build_parser():
     p.add_argument("--lookback-days", dest="lookback_days", type=int, default=30,
                    help="With no gw_id: only events from the last N days (0 = all). Default: 30")
     p.add_argument("--status", default="completed", choices=["completed", "planned"],
-                   help="Planned pointings are tagged so `extract --exclude-planned` can use them and "
-                        "`clear-planned` can remove them. Default: completed")
+                   help="Planned pointings are tagged so `extract --exclude-planned` can use them, and are "
+                        "replaced on every planned sync. Default: completed")
     p.set_defaults(func=cmd_sync_pointings)
 
     # tm-ingest
@@ -1089,22 +1060,10 @@ def build_parser():
                    help="Only this event. Default: all recent significant events.")
     p.add_argument("--lookback-days", dest="lookback_days", type=int, default=30,
                    help="Alerts/events from the last N days (0 = all). Default: 30")
-    p.add_argument("--only-with-pointings", dest="only_with_pointings", action="store_true",
-                   help="Only ingest events that already have Treasure Map pointings.")
-    p.add_argument("--skip-pointings", dest="skip_pointings", action="store_true", help="Ingest events only.")
     p.add_argument("--role", default="observation", choices=["observation", "test", "all"],
                    help="Alert role: real events (observation), LIGO mock MS... events (test), or both. Mock "
                         "alerts are frequent, so pair `test` with a short --lookback-days. Ignored with --gw-id.")
-    p.add_argument("--planned", action="store_true",
-                   help="Also load planned pointings and extract tiles that avoid them (*_exclplanned.txt).")
     p.set_defaults(func=cmd_tm_ingest)
-
-    # clear-planned
-    p = sub.add_parser("clear-planned", help="Remove an event's planned Treasure Map pointings from the DB")
-    p.add_argument("gw_id", help="LIGO superevent name, e.g. S230529ay")
-    p.add_argument("--healpix-file", dest="healpix_file", default=None,
-                   help="Only this map's planned pointings. Default: all of the event's maps.")
-    p.set_defaults(func=cmd_clear_planned)
 
     # delete-event
     p = sub.add_parser("delete-event",

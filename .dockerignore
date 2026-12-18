@@ -1,8 +1,9 @@
 .git
 **/__pycache__
+*.egg-info
+build
 Settings.ini
 docker/.env
-CLAUDE.local.md
 docs
 *.pdf
 *.png

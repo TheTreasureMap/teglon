@@ -1,4 +1,4 @@
-"""Tests for the gwtm-facing HTTP API (web/project/__init__.py) and the coverage contours behind /contours.
+"""Tests for the gwtm-facing HTTP API (web/api.py) and the coverage contours behind /contours.
 
 No database or network: tm_tiling's DB-backed helpers are replaced with fakes, and runs execute on the API's
 real background thread (tests wait for it by queueing a no-op behind them).
@@ -11,14 +11,14 @@ import threading
 import unittest
 from unittest import mock
 
-from tests.test_tm_pipeline import _import_without_db
+from tests._helpers import import_without_db
 
 HAS_FASTAPI = importlib.util.find_spec("fastapi") is not None and importlib.util.find_spec("httpx") is not None
 HAS_SKYMAP = importlib.util.find_spec("ligo") is not None and importlib.util.find_spec("healpy") is not None
 if HAS_FASTAPI:
     from fastapi.testclient import TestClient
-api = _import_without_db("web.project") if HAS_FASTAPI else None
-tm_tiling = api.tm_tiling if HAS_FASTAPI else _import_without_db("web.src.services.tm_tiling")
+api = import_without_db("web.api") if HAS_FASTAPI else None
+tm_tiling = api.tm_tiling if HAS_FASTAPI else import_without_db("web.src.services.tm_tiling")
 
 TOKEN = "test-token"
 AUTH = {"Authorization": "Bearer " + TOKEN}
@@ -32,12 +32,12 @@ class TestApi(unittest.TestCase):
         self.client = TestClient(api.app)
         self.tmp = tempfile.TemporaryDirectory()
         self.table = os.path.join(self.tmp.name, "table.txt")
-        self.detector = None   # (Detector.id, Name) once the instrument has a grid
+        self.detector = None   # what detector_for_instrument returns once the instrument is set up
         for patch in (
             mock.patch.dict(os.environ, {"TEGLON_API_TOKEN": TOKEN}),
             mock.patch.object(tm_tiling, "latest_map", lambda g: (7, "bayestar.fits") if g == "S1" else (None, None)),
             mock.patch.object(tm_tiling, "detector_for_instrument", lambda i: self.detector),
-            mock.patch.object(tm_tiling, "tile_file_path", lambda *a: self.table),
+            mock.patch.object(api.tiles_json, "tile_file_path", lambda *a: self.table),
             mock.patch.object(api.tiles_json, "tile_file_to_json", lambda p: {"pointings": [{"ra": 1.0}]}),
         ):
             patch.start()
@@ -65,18 +65,34 @@ class TestApi(unittest.TestCase):
         with mock.patch.object(tm_tiling, "query_db", mock.Mock(side_effect=RuntimeError("Unknown server host"))):
             r = self.client.get("/health")
         self.assertEqual(r.status_code, 503)
-        self.assertIn("Unknown server host", r.json()["message"])
+        self.assertNotIn("Unknown server host", r.json()["message"])   # no DB details to unauthenticated callers
 
-    def test_token_required(self):
-        r = self.client.get("/suggested_pointings?graceid=S1&instrument_id=5")
+    def test_live_fails_on_a_hung_run(self):
+        self.assertEqual(self.client.get("/live").status_code, 200)
+        api._runs["x"] = {"task_id": "x", "kind": "setup", "graceid": "S1", "instrument_id": 5, "state": "STARTED",
+                          "started_at": api._now() - api.RUN_TIMEOUT * 2, "finished_at": None, "error": None}
+        self.assertEqual(self.client.get("/live").status_code, 503)
+
+    def test_token_checks(self):
+        url = "/suggested_pointings?graceid=S2&instrument_id=5"
+        r = self.client.get(url)
         self.assertEqual(r.status_code, 401)
         self.assertIn("message", r.json())
+        self.assertEqual(self.client.get(url, headers={"Authorization": "Bearer wrong"}).status_code, 401)
+        self.assertEqual(self.client.get(url, headers={"Authorization": "bearer " + TOKEN}).status_code, 404)
+        with mock.patch.dict(os.environ, {"TEGLON_API_TOKEN": ""}):
+            self.assertEqual(self.get(url).status_code, 503)
 
     def test_bad_params_and_unknown_event(self):
         self.assertEqual(self.get("/suggested_pointings?graceid=S1;drop&instrument_id=5").status_code, 400)
         self.assertEqual(self.get("/suggested_pointings?graceid=S1&instrument_id=x").status_code, 400)
+        self.assertEqual(self.get("/suggested_pointings?graceid=S1&instrument_id=%d" % 2 ** 31).status_code, 400)
+        self.assertEqual(self.get("/suggested_pointings?graceid=S1%0A&instrument_id=5").status_code, 400)
         r = self.get("/suggested_pointings?graceid=S2&instrument_id=5")
         self.assertEqual((r.status_code, r.json()["message"]), (404, "Teglon hasn't processed this event yet"))
+        with mock.patch.object(tm_tiling, "latest_map", mock.Mock(side_effect=RuntimeError("Unknown server host"))):
+            r = self.get("/suggested_pointings?graceid=S1&instrument_id=5")
+        self.assertEqual((r.status_code, r.json()["message"]), (503, "Teglon database unavailable"))
 
     def test_unknown_route_is_json(self):
         self.assertIn("message", self.get("/nope").json())

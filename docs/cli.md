@@ -94,6 +94,13 @@ Produce ranked tile lists from an already-ingested map. Selection options `--tel
 the region: `--min-ra`, `--max-ra`, `--min-dec`, `--max-dec` (all four required together).
 `--json` emits a per-telescope tile-file summary (filename + tile count) to stdout.
 
+`--exclude-observed` leaves out map pixels already covered by ingested pointings
+(`ObservedTile`, e.g. from `sync-pointings`), and `--cum-prob` then applies to the probability
+still uncovered. `--exclude-planned` implies it and also leaves out pixels covered by other
+groups' planned Treasure Map pointings. Each writes its own tables (`*_exclobs.txt`,
+`*_exclplanned.txt`), so the plain ones are kept. `plot --tele a` uses whichever of a
+detector's plain or `_exclobs` table was written last.
+
 ### `teglon trigger <GWID>`
 Ingest + galaxy-reweight a skymap and export the updated 4D HEALPix map in one step —
 the common per-event entry point. Options: `--no-ingest` (skip load-map; export from an
@@ -142,6 +149,25 @@ original map it returns the full-resolution credible areas (e.g. GW170817 90% =
 Ingest community / observed tiles into the `ObservedTile` tables. `--tile-dir`
 defaults to `./web/events/{GWID}/observed_tiles`.
 
+## `teglon sync-pointings [GWID ...]`
+Load Treasure Map pointings into `ObservedTile` against each event's latest map, for each
+instrument with a Teglon detector (`Detector.TM_id`). Only pointings not already loaded are
+added. Options: `--status completed|planned` (default `completed`; a planned sync also removes
+planned pointings Treasure Map no longer lists, and a completed sync removes those since observed), `--lookback-days N` (with no GW
+ids: events from the last N days, `0` = all; default 30). Reads the token from `TM_API_TOKEN`
+or `[treasuremap]` in `Settings.ini`.
+
+## `teglon tm-ingest`
+The Treasure Map cron flow: load each recent significant event not yet in Teglon, sync
+completed pointings, then `extract --exclude-observed` and `plot` every recent event not planned
+since its pointings last changed (so a failed plan is retried on the next run). Only an event's
+first skymap is loaded; later alert updates don't replace it. Options: `--gw-id` (one event), `--lookback-days` (default 30), `--role
+observation|test|all` (real events, LIGO mock `MS...` events, or both; ignored with `--gw-id`).
+
+## `teglon list-telescopes`
+List registered detectors with their Treasure Map id, declination range and static-grid size,
+and whether `extract` gives them galaxy-targeted output. `--json` for machine-readable output.
+
 ## `teglon efficiency <GWID>`
 Model transient detection efficiency against a library of light curves.
 Options: `--model-type` (`kne`, `grb`, …), `--num-cpu`, `--clobber`, `--json`
@@ -161,8 +187,10 @@ pickles. **Dry-run unless `--run`** (otherwise prints the plan). Options: `--run
 `--skip-init`, `--skip-pickles`, `--no-debug`.
 
 ### `teglon add-telescope`
-Register a new telescope/detector (e.g. LSST / Vera Rubin) from its Treasure Map id, and
-optionally build its static tile grid.
+Register a new telescope/detector (e.g. LSST / Vera Rubin) from its Treasure Map id and build
+its static tile grid. A detector already in the database under the same name is linked to the
+Treasure Map id instead. Instruments with a field of view under 0.2 sq deg get no grid: `extract`
+ranks catalogue galaxies for them instead.
 
 | Option | Default | Description |
 | --- | --- | --- |
@@ -171,8 +199,9 @@ optionally build its static tile grid.
 | `--width` / `--height` | — | FOV size (deg); rectangle only |
 | `--radius` | — | FOV radius (deg); circle only |
 | `--min-dec` / `--max-dec` | `-90` / `90` | Declination limits |
-| `--teglon-detector-id` | — | DB `Detector.id`; with `--prefix`, also build its static grid |
-| `--prefix` | — | Field-name prefix for the static grid (e.g. `L`) |
+| `--teglon-detector-id` | — | DB `Detector.id` to build the grid for (default: looked up by Treasure Map id) |
+| `--prefix` | automatic | Field-name prefix for the static grid (e.g. `L`); by default the shortest unused prefix of the name |
+| `--no-grid` | off | Only register the detector |
 
 Once a telescope is registered **and** gridded, `extract` tiles it automatically and it
 is selectable via `--tele <Name>`.
@@ -193,3 +222,4 @@ These are provided by the `./teglon` script (not the Python CLI):
 | `./teglon down` | Stop the stack |
 | `./teglon logs` | Follow database logs |
 | `./teglon dbshell` | Open a MySQL shell inside the network (no host port) |
+| `./teglon test` | Run the unit tests inside the image (extra args go to `unittest`) |

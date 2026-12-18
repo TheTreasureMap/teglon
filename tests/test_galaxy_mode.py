@@ -7,9 +7,10 @@ import types
 import unittest
 from unittest import mock
 
-from tests.test_tm_pipeline import _import_without_db
+from tests._helpers import import_without_db
+from web.src.services.galaxy_mode import GALAXY_TARGETED_SQL, GRIDDED_SQL
 
-tm_tiling = _import_without_db("web.src.services.tm_tiling")
+tm_tiling = import_without_db("web.src.services.tm_tiling")
 
 
 class TestEnsureTelescope(unittest.TestCase):
@@ -63,21 +64,8 @@ class TestEnsureTelescope(unittest.TestCase):
             tm_tiling.ensure_telescope(10)
 
 
-class TestDetectorForInstrument(unittest.TestCase):
-    def test_rule_and_row(self):
-        seen = []
-
-        def query_db(queries, **kw):
-            seen.append(queries[0])
-            return [[(9, "SMALL", 0)]]
-        with mock.patch.object(tm_tiling, "query_db", query_db):
-            self.assertEqual(tm_tiling.detector_for_instrument(10), (9, "SMALL", False))
-        self.assertIn(tm_tiling.GALAXY_TARGETED_SQL, seen[0])
-        self.assertIn("d.TM_id = 10", seen[0])
-
-
 HAS_TEGLON_DEPS = all(importlib.util.find_spec(m) is not None for m in ("healpy", "psutil", "billiard", "astroplan"))
-teglon = _import_without_db("web.src.services.teglon") if HAS_TEGLON_DEPS else None
+teglon = import_without_db("web.src.services.teglon") if HAS_TEGLON_DEPS else None
 
 
 @unittest.skipUnless(HAS_TEGLON_DEPS, "teglon.py's dependencies not installed (run inside the Teglon Docker image)")
@@ -108,18 +96,17 @@ class TestExtractTiles(unittest.TestCase):
             return [[(1, name, 0, 0, 0, 0.01, -90.0, 90.0, "POLYGON(())", int(self.detectors[name]))]]
         if "HealpixPixel_Galaxy_Weight" in q:
             return [[(1, "NGC 1", 10.0, -20.0, 0.3, 0.01, 0.02, 40.0, 12.0, 10.0)]]
-        if "running_tile_prob" in q:
+        if "StaticTile_HealpixPixel" in q:
             return [[(1, "T0001", 10.0, -20.0, 0.2, 0.01, 0.02, 300.0, 0.2)]]
-        if "d.TM_id IS NULL, d.id" in q:
-            return [[(n,) for n in self.gridded]]
-        if "d.TM_id IS NOT NULL AND" in q:
+        if GALAXY_TARGETED_SQL in q:   # checked first: it contains GRIDDED_SQL
             return [[(n,) for n in self.galaxy_tm]]
-        return [[(0, 0.0, 0.0)]]   # observed-pixel summary and map totals
+        if GRIDDED_SQL in q:
+            return [[(n,) for n in self.gridded]]
+        raise AssertionError("unexpected SQL: %s" % q)
 
     def extract(self, **kw):
         with mock.patch.object(teglon, "query_db", self.query_db):
-            return teglon.Teglon().extract_tiles(gw_id="S1", healpix_dir=self.event_dir, healpix_file="map.fits",
-                                                 exclude_observed=False, **kw)
+            return teglon.Teglon().extract_tiles(gw_id="S1", healpix_dir=self.event_dir, healpix_file="map.fits", **kw)
 
     def table(self, name):
         from astropy.table import Table
@@ -134,6 +121,12 @@ class TestExtractTiles(unittest.TestCase):
         big = self.table("BIG")
         self.assertEqual(big.meta["comments"]["TARGETS"], "tiles")
         self.assertEqual(list(big["Field_Name"]), ["T0001"])
+
+    def test_galaxy_table_records_no_cum_prob_cut(self):
+        self.extract(tele="SMALL")
+        self.assertIsNone(self.table("SMALL").meta["comments"]["CUM_PROB_CUT"])
+        self.extract(tele="BIG")
+        self.assertEqual(self.table("BIG").meta["comments"]["CUM_PROB_CUT"], 0.9)
 
     def test_all_detectors_refresh_only_requested_galaxy_tables(self):
         self.extract(tele="a")

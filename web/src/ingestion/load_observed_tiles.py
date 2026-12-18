@@ -1,17 +1,13 @@
 import os
-import re
 import sys
 import csv
-import json
 import time
 import pickle
-from collections import OrderedDict
+import tempfile
 
 import numpy as np
-import requests
 from astropy import units as u
 import astropy.coordinates as coord
-from astropy.time import Time
 import healpy as hp
 import pprint
 from astropy.table import Table
@@ -21,17 +17,10 @@ from web.src.objects.Detector import *
 from web.src.objects.Tile import *
 from web.src.objects.Pixel_Element import *
 from web.src.utilities.Database_Helpers import *
-from web.src.utilities.tm_bands import teglon_band_name, vega_to_ab_offset
+from web.src.utilities.tm_sources import TM_SOURCE, TM_SOURCE_PLANNED
 
 
 isDEBUG = False
-
-TREASUREMAP_BASE_URL = "https://treasuremap.space/api/v1"
-
-# ObservedTile.Source tags for Treasure Map rows. Planned pointings are tagged separately so they can be
-# excluded (or not) at extract time and cleared without touching completed observations.
-TM_SOURCE = "TreasureMap"
-TM_SOURCE_PLANNED = "TreasureMap-planned"
 
 # Columns the tile-loading loop expects; NaN is used for anything TM doesn't provide.
 TILE_COLUMNS = ["source", "field_name", "ra", "dec", "filter", "mjd", "exp_time", "mag_lim", "position_angle",
@@ -40,108 +29,8 @@ TILE_COLUMNS = ["source", "field_name", "ra", "dec", "filter", "mjd", "exp_time"
 UTILITIES_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "utilities")
 
 
-def tm_source(status):
-    return TM_SOURCE_PLANNED if status == "planned" else TM_SOURCE
-
-
-# ----------------------------------------------------------------------------------------------------------------
-# Treasure Map helpers
-# ----------------------------------------------------------------------------------------------------------------
-def _tm_get(endpoint, params):
-    base_url = (os.environ.get("TM_ENDPOINT") or TREASUREMAP_BASE_URL).rstrip("/")
-    url = "%s/%s" % (base_url, endpoint)
-    try:
-        r = requests.get(url, params=params, timeout=120)
-    except requests.RequestException as e:
-        # requests' message includes the full URL, i.e. the api_token query param; don't propagate it.
-        raise RuntimeError("Treasure Map `%s` request failed: %s" % (endpoint, type(e).__name__)) from None
-    if r.status_code != 200:
-        raise RuntimeError("Treasure Map `%s` request failed (%s): %s" % (endpoint, r.status_code, r.text[:500]))
-
-    # Older versions of the API return a JSON list of JSON-encoded strings; handle both shapes.
-    data = r.json()
-    if isinstance(data, str):
-        data = json.loads(data)
-    if isinstance(data, dict):
-        data = [data]
-    return [json.loads(d) if isinstance(d, str) else d for d in data]
-
-
-def _parse_point(position):
-    m = re.search(r'POINT\s*\(\s*([-+\d.eE]+)\s+([-+\d.eE]+)\s*\)', str(position))
-    if m is None:
-        raise ValueError("Could not parse pointing position `%s`" % position)
-    ra = float(m.group(1)) % 360.0
-    dec = float(m.group(2))
-    return ra, dec
-
-
-def _depth_to_ab_mag(depth, depth_unit, teglon_band=None):
-    if depth is None:
-        return None
-    unit = str(depth_unit or "").lower()
-    depth = float(depth)
-
-    if "ab_mag" in unit:
-        return depth
-    if "flux_jy" in unit:
-        if depth <= 0:
-            return None
-        return -2.5 * np.log10(depth / 3631.0)
-
-    if "vega_mag" in unit:
-        # Band-dependent offset (tm_bands.VEGA_TO_AB, Blanton & Roweis 2007); skip bands without one.
-        offset = vega_to_ab_offset(teglon_band)
-        return None if offset is None else depth + offset
-
-    # flux_erg needs a bandpass; skip rather than guess.
-    return None
-
-
-def pointings_to_table(pointings, source=TM_SOURCE):
-    """Convert Treasure Map pointing dicts to a Teglon tile table. Returns (table, skipped)."""
-    rows = []
-    skipped = []
-    for p in pointings:
-        pid = p.get("id")
-        try:
-            ra, dec = _parse_point(p.get("position"))
-        except ValueError as e:
-            skipped.append((pid, str(e)))
-            continue
-
-        if p.get("time") is None:
-            skipped.append((pid, "no observation time"))
-            continue
-        mjd = Time(str(p["time"]).replace(" ", "T"), format="isot", scale="utc").mjd
-
-        band = teglon_band_name(p.get("band"))
-        mag_lim = _depth_to_ab_mag(p.get("depth"), p.get("depth_unit"), band)
-        if mag_lim is None:
-            skipped.append((pid, "unsupported/missing depth (%s %s)" % (p.get("depth"), p.get("depth_unit"))))
-            continue
-
-        pa = p.get("pos_angle")
-        pa = 0.0 if pa is None else float(pa)
-
-        rows.append({
-            "source": source,
-            "field_name": "TM_%s" % pid,
-            "ra": ra,
-            "dec": dec,
-            "filter": band,
-            "mjd": mjd,
-            "exp_time": np.nan,  # TM pointings don't carry exposure time
-            "mag_lim": float(mag_lim),
-            "position_angle": pa,
-            "x0": np.nan, "x0_err": np.nan,
-            "a": np.nan, "a_err": np.nan,
-            "n": np.nan, "n_err": np.nan,
-        })
-
-    table = Table(rows=[[r[c] for c in TILE_COLUMNS] for r in rows], names=TILE_COLUMNS) if rows \
-        else Table(names=TILE_COLUMNS)
-    return table, skipped
+def tile_table(rows):
+    return Table(rows=rows, names=TILE_COLUMNS) if rows else Table(names=TILE_COLUMNS)
 
 
 # ----------------------------------------------------------------------------------------------------------------
@@ -155,7 +44,7 @@ def _nan_to_none(val):
     return None if np.isnan(val) else val
 
 
-def load_tables(gw_id, healpix_file, tile_dir, tables_by_detector_name):
+def load_tables(gw_id, healpix_file, tile_dir, tables_by_detector):
     """Load tile tables for one or more detectors against the map (gw_id, healpix_file).
     Keys are Detector.Name, or Detector.id (int) to pick one of several detectors sharing a Name.
 
@@ -165,8 +54,8 @@ def load_tables(gw_id, healpix_file, tile_dir, tables_by_detector_name):
     pickle_output_dir = "%s/pickles/" % UTILITIES_DIR
     inserted = {}
 
-    tables_by_detector_name = {d: t for d, t in tables_by_detector_name.items() if len(t) > 0}
-    if len(tables_by_detector_name) == 0:
+    tables_by_detector = {d: t for d, t in tables_by_detector.items() if len(t) > 0}
+    if len(tables_by_detector) == 0:
         print("No tiles to load.")
         return 0, inserted
 
@@ -209,7 +98,7 @@ def load_tables(gw_id, healpix_file, tile_dir, tables_by_detector_name):
     os.makedirs(tile_dir, exist_ok=True)
 
     rc = 0
-    for detector_key, input_table in tables_by_detector_name.items():
+    for detector_key, input_table in tables_by_detector.items():
         # One detector failing shouldn't stop the others from loading.
         try:
             detector_rc, n = _load_detector_table(detector_key, input_table, tile_dir, healpix_map_id,
@@ -237,8 +126,7 @@ def _load_detector_table(input_detector_name, input_table, tile_dir, healpix_map
     else:
         detector_query = query_db([detector_select + "Name = %s"], params_list=[(input_detector_name,)])[0]
     if len(detector_query) == 0:
-        print("Detector `%s` not found in Teglon's Detector table. Use --detector_name to map the Treasure "
-              "Map instrument to a Teglon detector. Skipping..." % input_detector_name)
+        print("Detector `%s` not found in Teglon's Detector table. Skipping..." % input_detector_name)
         return 1, 0
     detector_result = detector_query[0]
 
@@ -253,9 +141,8 @@ def _load_detector_table(input_detector_name, input_table, tile_dir, healpix_map
     #       (Detector_id, MJD, Filter, N128_SkyPixel_id, HealpixMap_id)
     #       While exp time, mag lim, etc might be different, there's no legitimate way for the same detector to
     #       take > 1 "r-band" image at the exact same.
-    #       Treasure Map rows are instead keyed by their TM pointing id (FieldName `TM_<id>`): dithers reported with
-    #       the same nominal time land in the same N128 pixel but are distinct pointings, and it's the id that
-    #       get_TM_pointings uses to decide what's already loaded.
+    #       Treasure Map rows are keyed by TM pointing id (FieldName `TM_<id>`) per Source instead: dithers share
+    #       MJD and N128 pixel.
     #   1. Check for duplication within the db. This preempts duplication within the payload.
     #   2. Check for duplication within the payload.
     #   3. Only upload tile-pixel relations for uploaded tiles (vs all tiles in the db)
@@ -295,8 +182,7 @@ def _load_detector_table(input_detector_name, input_table, tile_dir, healpix_map
 
         filter_name = str(row['filter'])
         if filter_name not in filter_lookup:
-            print("\tUnknown filter `%s` for %s; skipping. Add it to TM_TO_TEGLON_BAND or the Band table." %
-                  (filter_name, field_name))
+            print("\tUnknown filter `%s` for %s; skipping." % (filter_name, field_name))
             unknown_filter_data.append((field_name, filter_name))
             continue
         filter_id = filter_lookup[filter_name]
@@ -309,8 +195,7 @@ def _load_detector_table(input_detector_name, input_table, tile_dir, healpix_map
         error_msg = "\tDuplicate Tile! (Detector: %s, MJD: %s, Filter_id: %s, N128_id: %s, HealpixMap_id: %s)" % \
                     (detector.id, mjd, filter_id, n128_id, healpix_map_id) + \
                     "\nSkipping! ***********\n"
-        if source in (TM_SOURCE, TM_SOURCE_PLANNED) and re.match(r"^TM_\d+$", field_name):
-            # Per Source, so a completed pointing isn't mistaken for its own planned copy.
+        if source in (TM_SOURCE, TM_SOURCE_PLANNED):
             unique_key = (detector.id, source, field_name, healpix_map_id)
             already_exists = query_db([select_existing_tm], params_list=[unique_key])[0]
         else:
@@ -364,8 +249,7 @@ def _load_detector_table(input_detector_name, input_table, tile_dir, healpix_map
     # Convert dictionary to list for db insert
     insert_observed_tile_list = [value for key, value in obs_tile_insert_data.items()]
 
-    # 3. Only insert tile-pixel data if there were tiles inserted (previous bug would regen tile-pixel relations
-    #       for ALL existing tiles...
+    # 3. Only link tiles just inserted.
     if len(insert_observed_tile_list) <= 0:
         print("No tiles inserted for %s!" % detector.name)
         print("Duplicates removed from input:")
@@ -380,18 +264,17 @@ def _load_detector_table(input_detector_name, input_table, tile_dir, healpix_map
         %s, %s, %s, %s, %s, %s, %s, %s)
     '''
 
+    # The new ids are read back by key, not as "the last N rows": the cron and the API can load at the same time.
+    max_id_before = query_db(["SELECT COALESCE(MAX(id), 0) FROM ObservedTile;"], raise_on_error=True)[0][0][0]
     print("Inserting %s tiles..." % len(insert_observed_tile_list))
     batch_insert(insert_observed_tile, insert_observed_tile_list)
     print("Done...")
 
-    # Only insert tile-pixel data for things just inserted!!!
-    select_inserted = '''
-        WITH NewINSERT AS (
-            SELECT id FROM ObservedTile ORDER BY id DESC LIMIT %s
-        )
-        SELECT id FROM NewINSERT ORDER BY id ASC;
-    '''
-    inserted_ids = query_db([select_inserted % len(insert_observed_tile_list)])[0]
+    sources = sorted({row[0] for row in insert_observed_tile_list})
+    inserted_ids = query_db(["SELECT id FROM ObservedTile WHERE id > %%s AND HealpixMap_id = %%s AND Detector_id = %%s "
+                             "AND Source IN (%s) ORDER BY id;" % ",".join(["%s"] * len(sources))],
+                            params_list=[(max_id_before, healpix_map_id, detector.id, *sources)],
+                            raise_on_error=True)[0]
     # generate id list
     id_list = ",".join([str(id[0]) for id in inserted_ids])
 
@@ -404,8 +287,9 @@ def _load_detector_table(input_detector_name, input_table, tile_dir, healpix_map
     finally:
         if not linked:
             print("Removing the %s tiles just inserted for %s ..." % (len(inserted_ids), detector.name))
-            query_db(["DELETE FROM ObservedTile_HealpixPixel WHERE ObservedTile_id IN (%s);" % id_list,
-                      "DELETE FROM ObservedTile WHERE id IN (%s);" % id_list], commit=True)
+            delete_rows("DELETE FROM ObservedTile_HealpixPixel WHERE ObservedTile_id IN (%s)", inserted_ids,
+                        raise_on_error=True)
+            delete_rows("DELETE FROM ObservedTile WHERE id IN (%s)", inserted_ids, raise_on_error=True)
     if not linked:
         return 1, 0
 
@@ -448,7 +332,9 @@ def _link_tiles_to_map_pixels(detector, id_list, tile_dir, healpix_map_id, healp
         print("None of these tiles overlap the map's stored pixels; nothing to link.")
         return True
 
-    tile_pixel_upload_csv = "%s/%s_tile_pixel_upload.csv" % (tile_dir, detector.name.replace("/", "_"))
+    # Unique name: two loads into the same event directory can run at once.
+    fd, tile_pixel_upload_csv = tempfile.mkstemp(dir=tile_dir, suffix="_tile_pixel_upload.csv")
+    os.close(fd)
 
     # Create CSV
     try:
@@ -510,90 +396,15 @@ class Teglon:
                           help='Directory for where to look for the healpix file.')
 
         parser.add_option('--tile_dir', default="./web/events/{GWID}/observed_tiles", type="str",
-                          help='Directory for where to look for observed tiles to import. In Treasure Map mode, '
-                               'this is where the temporary tile-pixel CSV is written.')
+                          help='Directory for where to look for observed tiles to import.')
 
-        parser.add_option('--tile_file', default="", type="str",
-                          help='File that contains the tile observations. Not needed if using --tm_instrument.')
-
-        # Treasure Map options
-        parser.add_option('--tm_api_token', default="", type="str",
-                          help='Treasure Map API token. Prefer the TM_API_TOKEN environment variable: a token passed '
-                               'here is visible to other users in `ps`.')
-
-        parser.add_option('--tm_graceid', default="", type="str",
-                          help='Treasure Map graceid to query. Defaults to `gw_id`.')
-
-        parser.add_option('--tm_instrument', default="", type="str",
-                          help='Treasure Map instrument name or id (e.g. `ZTF`). Setting this switches the script '
-                               'to pull pointings from the Treasure Map API instead of `tile_file`.')
-
-        parser.add_option('--tm_status', default="completed", type="str",
-                          help='Treasure Map pointing status to query (completed, planned, cancelled). '
-                               'Default: completed. Planned pointings are tagged Source=`%s`.' % TM_SOURCE_PLANNED)
-
-        parser.add_option('--tm_band', default="", type="str",
-                          help='Optional Treasure Map band filter (e.g. `r`).')
-
-        parser.add_option('--detector_name', default="", type="str",
-                          help='Teglon Detector.Name to associate the pointings with. In Treasure Map mode this '
-                               'defaults to the Treasure Map instrument name.')
-
-        parser.add_option('--tm_save_file', default="", type="str",
-                          help='Optional: write the converted Treasure Map pointings to this path in Teglon tile '
-                               'file format, so the run can be reproduced from a file later.')
+        parser.add_option('--tile_file', default="", type="str", help='File that contains the tile observations.')
 
         return (parser)
-
-    def fetch_treasuremap_tiles(self, api_token, graceid, instrument, status, band=""):
-        params = {
-            "api_token": api_token,
-            "graceid": graceid,
-            "instrument": instrument,
-            "status": status,
-        }
-        if band != "":
-            params["band"] = band
-
-        print("Querying Treasure Map pointings (graceid=%s, instrument=%s, status=%s%s)..." %
-              (graceid, instrument, status, ", band=%s" % band if band else ""))
-        pointings = _tm_get("pointings", params)
-        print("Retrieved %s pointings from Treasure Map." % len(pointings))
-
-        # Resolve the instrument name (used as the default Teglon detector name)
-        tm_instrument_name = instrument
-        instrument_ids = {p.get("instrumentid") for p in pointings if p.get("instrumentid") is not None}
-        if len(instrument_ids) > 1:
-            raise RuntimeError("Treasure Map returned pointings for multiple instruments %s; this script loads one "
-                               "detector at a time. Use a more specific --tm_instrument." % sorted(instrument_ids))
-        if len(instrument_ids) == 1:
-            try:
-                inst = _tm_get("instruments", {"api_token": api_token, "id": list(instrument_ids)[0]})
-                if len(inst) > 0 and inst[0].get("instrument_name"):
-                    tm_instrument_name = inst[0]["instrument_name"]
-            except Exception as e:
-                print("Could not resolve Treasure Map instrument name (%s); using `%s`." % (e, instrument))
-
-        table, skipped = pointings_to_table(pointings, source=tm_source(status))
-        if len(skipped) > 0:
-            print("Skipped %s Treasure Map pointings:" % len(skipped))
-            pprint.pprint(skipped)
-
-        return table, tm_instrument_name
 
     def main(self):
 
         is_error = False
-
-        use_treasuremap = self.options.tm_instrument != ""
-        tm_api_token = self.options.tm_api_token or os.environ.get("TM_API_TOKEN", "")
-        if use_treasuremap and tm_api_token == "":
-            # Same fallback as the cron sync: [treasuremap] in Settings.ini (the ./teglon Docker wrapper
-            # doesn't pass TM_API_TOKEN into the container).
-            from web.src.utilities.get_TM_pointings import treasuremap_settings
-            tm_api_token, tm_endpoint = treasuremap_settings()
-            os.environ.setdefault("TM_ENDPOINT", tm_endpoint)
-        tm_graceid = self.options.tm_graceid or self.options.gw_id
 
         # Parameter checks
         if self.options.gw_id == "":
@@ -604,13 +415,9 @@ class Teglon:
             is_error = True
             print("Healpix file is required.")
 
-        if use_treasuremap:
-            if tm_api_token == "":
-                is_error = True
-                print("A Treasure Map API token is required (--tm_api_token or TM_API_TOKEN).")
-        elif self.options.tile_file == "":
+        if self.options.tile_file == "":
             is_error = True
-            print("Either --tile_file or --tm_instrument is required.")
+            print("Tile file is required.")
 
         if is_error:
             print("Exiting...")
@@ -632,7 +439,7 @@ class Teglon:
             is_error = True
             print("Healpix file `%s` does not exist." % hpx_path)
 
-        if not use_treasuremap and not os.path.exists(tile_path):
+        if not os.path.exists(tile_path):
             is_error = True
             print("Tile file `%s` does not exist." % tile_path)
 
@@ -640,30 +447,8 @@ class Teglon:
             print("Exiting...")
             return 1
 
-        # Load the input tiles, either from Treasure Map or from a file
-        if use_treasuremap:
-            try:
-                input_table, tm_instrument_name = self.fetch_treasuremap_tiles(tm_api_token, tm_graceid,
-                                                                               self.options.tm_instrument,
-                                                                               self.options.tm_status,
-                                                                               self.options.tm_band)
-            except Exception as e:
-                print("Error retrieving Treasure Map pointings:\n%s\nExiting..." % e)
-                return 1
-
-            input_detector_name = self.options.detector_name or tm_instrument_name
-
-            if self.options.tm_save_file != "":
-                input_table.meta["comments"] = OrderedDict([("detector_name", input_detector_name)])
-                ascii.write(input_table, self.options.tm_save_file, format="ecsv", overwrite=True)
-                print("Wrote converted Treasure Map pointings to `%s`" % self.options.tm_save_file)
-
-            if len(input_table) == 0:
-                print("No usable Treasure Map pointings. Exiting...")
-                return 0
-        else:
-            input_table = ascii.read(tile_path, delimiter=' ')
-            input_detector_name = self.options.detector_name or input_table.meta["comments"]["detector_name"]
+        input_table = ascii.read(tile_path, delimiter=' ')
+        input_detector_name = input_table.meta["comments"]["detector_name"]
 
         rc, _ = load_tables(self.options.gw_id, self.options.healpix_file, formatted_tile_dir,
                             {input_detector_name: input_table})
@@ -673,12 +458,7 @@ class Teglon:
 if __name__ == "__main__":
     useagestring = """python load_observed_tiles.py [options]
 
-From a tile file:
 python load_observed_tiles.py --gw_id <gwid> --healpix_file <filename> --tile_file <tile file>
-
-From the Treasure Map API (token from the TM_API_TOKEN env var):
-python load_observed_tiles.py --gw_id <gwid> --healpix_file <filename> --tm_instrument ZTF \\
-    [--detector_name <Teglon detector name>] [--tm_band r] [--tm_status completed]
 """
 
     start = time.time()

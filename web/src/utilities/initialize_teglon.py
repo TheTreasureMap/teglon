@@ -538,7 +538,7 @@ class Teglon:
                 tm_api_token, tm_base_url = treasuremap_settings()
 
                 # Sanity - only proceed if these values are present
-                if not (tm_api_token == '' or tm_api_token is None or tm_base_url == '' or tm_base_url is None):
+                if tm_api_token:
                     # get all photometric instruments
                     instrument_url = 'instruments'
                     instrument_synopsis_request = {

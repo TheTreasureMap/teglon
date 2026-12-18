@@ -261,7 +261,7 @@ def batch_insert(insert_statement, insert_data, batch_size=50000):
     _dbg("batch_insert execution time: %s" % (_tend - _tstart))
     _dbg("********* end DEBUG ***********\n")
 
-def delete_rows(delete_query, id_tuples_to_delete):
+def delete_rows(delete_query, id_tuples_to_delete, raise_on_error=False):
     # Start with
     batch_size = 10000
     i = 0
@@ -282,7 +282,7 @@ def delete_rows(delete_query, id_tuples_to_delete):
         _dbg("%s:%s" % (i, j))
 
         id_string = ",".join([str(id_tup[0]) for id_tup in id_tuples_to_delete[i:j]])
-        query_db([delete_query % id_string], commit=True)
+        query_db([delete_query % id_string], commit=True, raise_on_error=raise_on_error)
         i = j
         j += batch_size
 
@@ -298,7 +298,7 @@ def delete_rows(delete_query, id_tuples_to_delete):
     _dbg("%s:%s" % (i, k))
 
     id_string = ",".join([str(id_tup[0]) for id_tup in id_tuples_to_delete[i:k]])
-    query_db([delete_query % id_string], commit=True)
+    query_db([delete_query % id_string], commit=True, raise_on_error=raise_on_error)
 
     t2 = time.time()
 

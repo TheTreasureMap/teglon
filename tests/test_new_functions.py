@@ -94,9 +94,6 @@ class TestGridPrefix(unittest.TestCase):
         self.assertEqual(tc.choose_grid_prefix("Sinistro", {"s", "SI"}), "SIN")
         self.assertEqual(tc.choose_grid_prefix("T80S_T80S-Cam", {"T"}), "T80S")
 
-    def test_skips_prefixes_ending_in_a_digit(self):
-        self.assertEqual(tc.choose_grid_prefix("T80S", {"T"}), "T80S")
-
     def test_all_taken_appends_number(self):
         self.assertEqual(tc.choose_grid_prefix("AB", {"A", "AB"}), "AB2X")
 

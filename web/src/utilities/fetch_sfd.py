@@ -1,52 +1,39 @@
-import hashlib
+"""Download the SFD dust maps from Harvard Dataverse. Dataverse rejects dustmaps.sfd.fetch()'s requests (no
+User-Agent), so this sends its own and checks each file's MD5."""
+
 import os
-import tempfile
+import time
 
 import requests
+from dustmaps.fetch_utils import check_md5sum, get_md5sum
+
+from web.src.utilities.filesystem_utilties import write_atomically
 
 
 DATAVERSE_URL = "https://dataverse.harvard.edu"
 SFD_DOI = "10.7910/DVN/EWCNL5"
-USER_AGENT = "Teglon/0.2 (https://github.com/phelipedarc/teglon_O4_updated) sne@lco.global"
+USER_AGENT = "Teglon/0.2 (https://github.com/gw-commons/teglon)"
+CHUNK = 1024 * 1024
 
 
 def _download_file(url, destination, expected_md5):
-    if os.path.isfile(destination):
-        digest = hashlib.md5()
-        with open(destination, "rb") as source:
-            for chunk in iter(lambda: source.read(1024 * 1024), b""):
-                digest.update(chunk)
-        if digest.hexdigest() == expected_md5:
-            print("File exists. Not overwriting.")
-            return
+    if check_md5sum(destination, expected_md5, chunk_size=CHUNK):
+        print("File exists. Not overwriting.")
+        return
+
+    def write(path):
+        with requests.get(url, headers={"User-Agent": USER_AGENT}, stream=True, timeout=60) as response:
+            response.raise_for_status()
+            with open(path, "wb") as fh:
+                for chunk in response.iter_content(chunk_size=CHUNK):
+                    fh.write(chunk)
+        digest = get_md5sum(path, chunk_size=CHUNK)
+        if digest != expected_md5:
+            raise RuntimeError("Downloaded SFD file has an unexpected MD5 checksum: %s (expected %s)"
+                               % (digest, expected_md5))
 
     os.makedirs(os.path.dirname(destination), exist_ok=True)
-    fd, temporary_name = tempfile.mkstemp(dir=os.path.dirname(destination))
-    os.close(fd)
-    digest = hashlib.md5()
-    try:
-        with requests.get(
-            url,
-            headers={"User-Agent": USER_AGENT},
-            stream=True,
-            timeout=60,
-        ) as response:
-            response.raise_for_status()
-            with open(temporary_name, "wb") as destination_file:
-                for chunk in response.iter_content(chunk_size=1024 * 1024):
-                    if chunk:
-                        destination_file.write(chunk)
-                        digest.update(chunk)
-        if digest.hexdigest() != expected_md5:
-            raise RuntimeError(
-                "Downloaded SFD file has an unexpected MD5 checksum: {} (expected {})".format(
-                    digest.hexdigest(), expected_md5
-                )
-            )
-        os.replace(temporary_name, destination)
-    finally:
-        if os.path.exists(temporary_name):
-            os.unlink(temporary_name)
+    write_atomically(destination, write, time.time())
 
 
 def fetch_sfd(data_dir):
